@@ -1479,13 +1479,14 @@ function loadStatementsBox() {
     if (!d.configured) h = '⚙️ Drive is not connected: '+esc(d.configError||"")+'<br>See SETUP_GOOGLE_DRIVE.md. You can still upload files below.';
     else h = 'Share your statements folder (Viewer) with:<br><b style="user-select:all">'+esc(d.email)+'</b>'+
       (d.folders.length ? '<br>📁 Folders: '+d.folders.map(function(f){ return '<a href="https://drive.google.com/drive/folders/'+esc(f)+'" target="_blank">…'+esc(f.slice(-6))+'</a> <a href="#" onclick="removeDriveFolder(\''+esc(f)+'\');return false" style="color:#C62828">✕</a>'; }).join(" · ")+
-        '<br>Last check: '+(d.lastSync?new Date(d.lastSync).toLocaleString("th-TH"):"never")+' · checks again by itself every 6 hours' : '<br>📁 No folder yet — paste a folder link below');
+        '<br>Last check: '+(d.lastSync?new Date(d.lastSync).toLocaleString("th-TH"):"never")+' · checks again by itself every 6 hours'+
+        '<br>Read month folders from <input type="month" value="'+esc(d.readFrom)+'" style="width:auto;padding:4px 6px;font-size:12px" onchange="setReadFrom(this.value)"> (older folders are skipped)' : '<br>📁 No folder yet — paste a folder link below');
     document.getElementById("driveBox").innerHTML = h;
     document.getElementById("driveSyncBtn").disabled = !(d.configured && d.folders.length);
     var when = function(t){ var x = new Date(t); return x.toLocaleDateString("th-TH",{day:"numeric",month:"short"})+" "+x.toLocaleTimeString("th-TH",{hour:"2-digit",minute:"2-digit"}); };
     document.getElementById("importLog").innerHTML = (d.log||[]).length ?
       '<div class="rdy-title mt">📂 Files read recently</div><table class="stats-table"><tr><th></th><th>File</th><th>Result</th><th>When</th></tr>'+
-      d.log.slice(0,25).map(function(x){ return '<tr><td>'+(x.ok?"✅":x.skipped?"⏭":"❌")+'</td><td style="word-break:break-all">'+esc(x.file)+'<div class="small">'+(x.source==="drive"?"Drive":"upload")+'</div></td><td>'+esc(x.msg)+'</td><td class="small">'+when(x.at)+'</td></tr>'; }).join("")+'</table>' : '';
+      d.log.slice().sort(function(a,b){ var w=function(x){ return x.ok?2:x.skipped?1:0; }; return w(a)-w(b) || String(b.at).localeCompare(String(a.at)); }).slice(0,40).map(function(x){ return '<tr><td>'+(x.ok?"✅":x.skipped?"⏭":"❌")+'</td><td style="word-break:break-all">'+esc(x.file)+'<div class="small">'+(x.source==="drive"?"Drive":"upload")+'</div></td><td>'+esc(x.msg)+'</td><td class="small">'+when(x.at)+'</td></tr>'; }).join("")+'</table>' : '';
   });
   var y = document.getElementById("repYear").value, m = document.getElementById("repMonth").value;
   api("GET","/api/statements?year="+y+"&month="+m).then(function(d){
@@ -1494,6 +1495,10 @@ function loadStatementsBox() {
       A.map(function(a){ return '<tr><td>'+esc(a.label)+'</td><td>'+(a.coverage==="full"?"✅ full":a.coverage==="partial"?"◐ part":"❌ none")+'</td><td class="num">'+fmtB(a.moneyOut)+'</td><td class="num">'+(a.matched+a.internal)+'</td><td class="num">'+a.noSlip+'</td><td class="num">'+fmtB(a.sales)+'</td></tr>'; }).join("")+'</table>'
       : '<div class="small">No statements imported yet.</div>';
   });
+}
+function setReadFrom(v) {
+  if (!v) return;
+  api("POST","/api/drive/read-from",{month:v}).then(function(d){ if (d.ok) { toast("📁 Reading from "+v); loadStatementsBox(); } else toast("❌ "+(d.error||"error")); });
 }
 function removeDriveFolder(id) {
   if (!confirm("Stop reading this Drive folder?")) return;
