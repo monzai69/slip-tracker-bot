@@ -1186,10 +1186,17 @@ function importMessage(r) {
 }
 function logImport(file, source, r) {
   var s = loadSettings();
-  s.importLog = [{ at: new Date().toISOString(), file: file, source: source, ok: !!r.ok, skipped: !!r.skipped, msg: importMessage(r) }].concat(s.importLog || []).slice(0, 60);
+  s.importLog = [{ at: new Date().toISOString(), file: file, source: source, ok: !!r.ok, skipped: !!r.skipped, msg: importMessage(r) }]
+    .concat((s.importLog || []).filter(function(x) { return x.file !== file; })).slice(0, 80); // one row per file: its latest result
   saveSettings(s);
 }
 function pdfSkip(name) { return "payroll PDF (per person) — not needed, the payroll CSV is used"; }
+function driveErrorText(e) {
+  var st = e.response && e.response.status;
+  if (st === 403) return "Drive would not let the app download this file — downloading may be turned off for viewers, or it is a shortcut to someone else's file. Put the real file in the folder, or allow downloads.";
+  if (st === 404) return "file not found on Drive (moved or deleted during the check)";
+  return e.message;
+}
 var driveSyncing = false;
 // full = read every file again (after a fix, or to re-check)
 async function driveSync(full) {
@@ -1202,20 +1209,22 @@ async function driveSync(full) {
     var files = [];
     for (var fi = 0; fi < folders.length; fi++) files = files.concat(await driveListAll(folders[fi]));
     var st = loadStatements();
+    var from = driveReadFrom(), older = 0;
     for (var i = 0; i < files.length; i++) {
       var f = files[i];
+      if (isBeforeReadFrom(f.path, from)) { older++; continue; }
       if (!full && st.drive[f.id] === f.modifiedTime) continue; // unchanged since last sync
       var isCsv = /\.csv$/i.test(f.name) || f.mimeType === "text/csv";
       var isXlsx = /\.xlsx$/i.test(f.name) || f.mimeType === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
       var r;
       if ((isCsv || isXlsx) && Number(f.size || 0) < 15e6) {
         try { r = await importAny(await driveDownload(f.id), { name: f.name, source: "drive", driveId: f.id, folderMonth: monthFromPath(f.path) }); }
-        catch (e) { r = { ok: false, error: e.message }; }
+        catch (e) { r = { ok: false, error: driveErrorText(e) }; }
       } else if (/\.pdf$/i.test(f.name) || f.mimeType === "application/pdf") {
         if (/payroll|เงินเดือน/i.test(f.name)) r = { ok: false, skipped: true, error: pdfSkip(f.name) };
         else {
           try { r = await importAny(await driveDownload(f.id), { name: f.name, source: "drive", driveId: f.id, folderMonth: monthFromPath(f.path) }); }
-          catch (e) { r = { ok: false, error: e.message }; }
+          catch (e) { r = { ok: false, error: driveErrorText(e) }; }
         }
       }
       else if (f.mimeType === "application/vnd.google-apps.spreadsheet") r = { ok: false, skipped: true, error: "Google Sheets file — keep the original .xlsx / .csv (turn off Drive's 'Convert uploads')" };
@@ -1237,7 +1246,7 @@ async function driveSync(full) {
     var s2 = loadSettings();
     s2.driveLastSync = new Date().toISOString();
     saveSettings(s2);
-    return { ok: true, checked: files.length, results: results };
+    return { ok: true, checked: files.length - older, skippedOlder: older, readFrom: from, results: results };
   } catch (e) {
     var msg = e.response && e.response.data ? JSON.stringify(e.response.data).slice(0, 300) : e.message;
     console.error("Drive sync:", msg);
@@ -1247,8 +1256,26 @@ async function driveSync(full) {
 // folder names like "1026" (MM + YY) say which month the files inside belong to
 function monthFromPath(p) {
   var parts = String(p || "").split("/").slice(0, -1).reverse();
-  for (var i = 0; i < parts.length; i++) { var m = /^(0[1-9]|1[0-2])(\d{2})$/.exec(parts[i].trim()); if (m) return "20" + m[2] + "-" + m[1]; }
+  for (var i = 0; i < parts.length; i++) {
+    var x = parts[i].trim(), m = /^(0[1-9]|1[0-2])(\d{2})$/.exec(x);
+    if (m) return "20" + m[2] + "-" + m[1];
+    m = /^(20\d{2})[_-](0[1-9]|1[0-2])$/.exec(x);
+    if (m) return m[1] + "-" + m[2];
+  }
   return null;
+}
+function yearFromPath(p) {
+  var y = String(p || "").split("/").slice(0, -1).map(function(x) { return x.trim(); }).filter(function(x) { return /^20\d{2}$/.test(x); });
+  return y.length ? y[y.length - 1] : null;
+}
+// files in month folders before this month are history: skipped, not logged (owner can change it)
+var DRIVE_READ_FROM = "2026-09";
+function driveReadFrom() { return loadSettings().driveReadFrom || DRIVE_READ_FROM; }
+function isBeforeReadFrom(p, from) {
+  var m = monthFromPath(p);
+  if (m) return m < from;
+  var y = yearFromPath(p);
+  return !!y && y < from.slice(0, 4);
 }
 function driveFolders(s) { return (s.driveFolders || []).concat(s.driveFolderId && (s.driveFolders || []).indexOf(s.driveFolderId) === -1 ? [s.driveFolderId] : []); }
 function driveAutoSync() {
@@ -2715,7 +2742,7 @@ app.post("/api/payroll/branch-map", auth, function(req, res) {
 });
 app.get("/api/drive", auth, function(req, res) {
   var c = driveCreds(), s = loadSettings();
-  res.json({ configured: !!(c && c.client_email), email: c ? c.client_email : null, configError: driveConfigError(), folders: driveFolders(s), lastSync: s.driveLastSync || null, log: s.importLog || [] });
+  res.json({ configured: !!(c && c.client_email), email: c ? c.client_email : null, configError: driveConfigError(), folders: driveFolders(s), lastSync: s.driveLastSync || null, readFrom: driveReadFrom(), log: s.importLog || [] });
 });
 // several folders (e.g. sales / petty cash, and statement/2026/MMYY); remove: true takes one out
 app.post("/api/drive/folder", auth, function(req, res) {
@@ -2739,6 +2766,15 @@ app.get("/api/petty/categories", auth, function(req, res) {
   Object.values(d.branches).forEach(function(B) { Object.values(B.entries).forEach(function(e) { if (e.status === "สำเร็จ" && e.out > 0 && /รายจ่าย/.test(e.type)) tot[e.category] = (tot[e.category] || 0) + e.out; }); });
   res.json({ categories: Object.keys(tot).sort(function(a, b) { return tot[b] - tot[a]; }).map(function(c) { return { category: c, total: round2(tot[c]), mapped: (pnl.pettyCatMap || {})[c] || null }; }),
     branches: Object.keys(d.branches).map(function(raw) { var B = d.branches[raw]; return { name: raw, periods: B.periods.map(function(p) { return p.from + " → " + p.to; }) }; }) });
+});
+app.post("/api/drive/read-from", auth, function(req, res) {
+  var v = String(req.body.month || "");
+  if (!/^\d{4}-\d{2}$/.test(v)) return res.status(400).json({ error: "month as YYYY-MM" });
+  var s = loadSettings(); s.driveReadFrom = v;
+  // forget files logged from months now before the start
+  s.importLog = (s.importLog || []).filter(function(x) { return !isBeforeReadFrom(x.file, v); });
+  saveSettings(s);
+  res.json({ ok: true, readFrom: v });
 });
 app.post("/api/drive/sync", auth, async function(req, res) { res.json(await driveSync(!!(req.body && req.body.full))); });
 // remove one month's payroll (wrong file)
@@ -3341,4 +3377,4 @@ if (require.main === module) {
 }
 // exported for offline test scripts only
 module.exports = { app: app, client: client, classify: classify, loadAccounts: loadAccounts, checkMonth: checkMonth, monthTotals: monthTotals, makeReport: makeReport, scheduleTick: scheduleTick, linkSuggestions: linkSuggestions, nameMatchesAlias: nameMatchesAlias, readinessText: readinessText, reportReadyText: reportReadyText, suggestYearFix: suggestYearFix, suspectDates: suspectDates, duplicateOf: duplicateOf, similarToAccount: similarToAccount, correctedName: correctedName, pnlMonth: pnlMonth, loadPnl: loadPnl,
-  importStatement: importStatement, importAny: importAny, parseDailyReport: parseDailyReport, missingDailyDates: missingDailyDates, salesRouting: salesRouting, balanceEstimate: balanceEstimate, balanceText: balanceText, pnlReadiness: pnlReadiness, overviewText: overviewText, reconMonth: reconMonth, payrollPlan: payrollPlan, applyPayroll: applyPayroll, driveSync: driveSync, parseCounterparty: parseCounterparty, loadStatements: loadStatements };
+  importStatement: importStatement, importAny: importAny, parseDailyReport: parseDailyReport, monthFromPath: monthFromPath, isBeforeReadFrom: isBeforeReadFrom, missingDailyDates: missingDailyDates, salesRouting: salesRouting, balanceEstimate: balanceEstimate, balanceText: balanceText, pnlReadiness: pnlReadiness, overviewText: overviewText, reconMonth: reconMonth, payrollPlan: payrollPlan, applyPayroll: applyPayroll, driveSync: driveSync, parseCounterparty: parseCounterparty, loadStatements: loadStatements };
