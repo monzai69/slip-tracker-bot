@@ -499,7 +499,8 @@ function loadAccounts() {
   return {
     branches: Array.isArray(a.branches) ? a.branches : [],
     aliases: Array.isArray(a.aliases) ? a.aliases : [],
-    accounts: Array.isArray(a.accounts) ? a.accounts : []
+    accounts: Array.isArray(a.accounts) ? a.accounts : [],
+    salesRouting: a.salesRouting && typeof a.salesRouting === "object" ? a.salesRouting : undefined
   };
 }
 function saveAccounts(a) { fs.writeFileSync(ACCTS_FILE, JSON.stringify(a, null, 2)); }
@@ -813,10 +814,16 @@ function importStatement(text, info) {
   if (kind === "scb_csv" && hint && P.lines.length && P.lines.every(function(l) { return l.date.slice(0, 7) === hint; })) {
     P.period = { from: hint + "-01", to: hint + "-" + String(new Date(+hint.slice(0, 4), +hint.slice(5), 0).getDate()).padStart(2, "0") };
   }
+  return saveParsedStatement(P, kind, info, text, "csv");
+}
+
+// store a parsed statement (CSV or PDF): balance chain checked, lines merged, original kept
+function saveParsedStatement(P, kind, info, original, ext) {
   if (!P.full || P.full.length < 8) return { ok: false, error: "account number not found in file" };
   if (!P.lines.length) return { ok: false, error: "no transactions in file" };
   var bc = checkBalances(P.opening, P.lines);
   if (!bc.ok) return { ok: false, error: bc.error };
+  if (typeof P.closing === "number" && Math.abs(P.closing - bc.closing) > 0.005) return { ok: false, error: "closing balance " + P.closing.toFixed(2) + " ≠ " + bc.closing.toFixed(2) + " from the lines" };
   var reg = loadAccounts();
   var acct = accountForStatement(reg, P.bank, P.full);
   saveAccounts(reg);
@@ -832,8 +839,8 @@ function importStatement(text, info) {
   P.lines.forEach(function(l) {
     var id = sha([P.full, l.date, l.time, l.out, l.in, l.balance].join("|")).slice(0, 12);
     if (have[id]) return; // same line already imported from an overlapping export
-    var cp = parseCounterparty(l.desc, P.bank);
-    var rec = Object.assign({ id: id, file: key, bank: P.bank, account: P.full, counterparty: cp }, l);
+    var cp = l.counterparty || parseCounterparty(l.desc, P.bank);
+    var rec = Object.assign({}, l, { id: id, file: key, bank: P.bank, account: P.full, counterparty: cp });
     if (old[id]) ["slipId", "resolved"].forEach(function(f) { if (old[id][f] !== undefined) rec[f] = old[id][f]; });
     st.lines.push(rec);
     have[id] = true;
@@ -845,9 +852,94 @@ function importStatement(text, info) {
   saveStatements(st);
   try {
     if (!fs.existsSync(STMT_DIR)) fs.mkdirSync(STMT_DIR, { recursive: true });
-    fs.writeFileSync(path.join(STMT_DIR, key + ".csv"), text);
+    fs.writeFileSync(path.join(STMT_DIR, key + "." + ext), original);
   } catch (e) { console.error("statement copy:", e.message); }
   return { ok: true, kind: kind, account: acctLabelOf(acct), period: P.period, lines: P.lines.length, added: added, closing: bc.closing };
+}
+
+// ── PDF statements (Krungsri, GSB …): Claude reads the PDF into rows, then the balance chain must add up ──
+var PDF_MODEL = "claude-opus-5-5";
+var PDF_KINDS = { card_sale: "รับเงินจากการขาย (บัตร)", cash_deposit: "ฝากเงินสดจากการขาย", transfer_in: "รับโอน", transfer_out: "โอนเงิน", bill_payment: "ชำระเงิน", fee: "ค่าธรรมเนียม", other: "อื่นๆ" };
+var NS = { type: ["string", "null"] }, NN = { type: ["number", "null"] };
+var PDF_SCHEMA = {
+  type: "object", additionalProperties: false,
+  required: ["is_statement", "bank", "account_number", "period_from", "period_to", "opening_balance", "closing_balance", "lines"],
+  properties: {
+    is_statement: { type: "boolean" }, bank: NS, account_number: NS, period_from: NS, period_to: NS, opening_balance: NN, closing_balance: NN,
+    lines: { type: "array", items: { type: "object", additionalProperties: false,
+      required: ["date", "time", "withdrawal", "deposit", "balance", "kind", "description", "counterparty_bank", "counterparty_account", "counterparty_name"],
+      properties: { date: { type: "string" }, time: NS, withdrawal: NN, deposit: NN, balance: NN, kind: { type: "string", enum: Object.keys(PDF_KINDS) },
+        description: { type: "string" }, counterparty_bank: NS, counterparty_account: NS, counterparty_name: NS } } }
+  }
+};
+var PDF_PROMPT = "This PDF should be a Thai bank account statement (e.g. Krungsri, GSB / ออมสิน). Read it into JSON.\n" +
+  "- is_statement: false if it is not an account statement (e.g. a payroll debit advice, a payment slip, a receipt). Then return empty lines.\n" +
+  "- account_number: every digit of the account number, no dashes. bank: the bank's name.\n" +
+  "- Dates as YYYY-MM-DD in the Gregorian year: Buddhist years (e.g. 2569) minus 543 → 2026. period_from / period_to: the statement's date range.\n" +
+  "- opening_balance: ยอดยกมา / B/F. closing_balance: ยอดยกไป / closing balance (null if not printed).\n" +
+  "- lines: EVERY transaction in the order printed, skipping the opening-balance row. withdrawal or deposit as a positive number (the other null). balance = the running balance printed on that line.\n" +
+  "- Thai text extracted from these PDFs can lose vowels; use the running balance to tell money in from money out.\n" +
+  "- kind: card_sale (card / ACH merchant settlement), cash_deposit (cash deposited, e.g. 'Deposit by Cash'), transfer_in, transfer_out, bill_payment, fee, other.\n" +
+  "- counterparty_*: the other side when printed (bank name, account digits as shown, name), else null.\n" +
+  "Copy numbers exactly as printed; never invent a line.";
+async function readPdfStatement(buf, retryNote) {
+  var resp = await axios.post("https://api.anthropic.com/v1/messages", {
+    model: PDF_MODEL, max_tokens: 16000,
+    output_config: { effort: "medium", format: { type: "json_schema", schema: PDF_SCHEMA } },
+    fallbacks: "default",
+    messages: [{ role: "user", content: [
+      { type: "document", source: { type: "base64", media_type: "application/pdf", data: buf.toString("base64") } },
+      { type: "text", text: PDF_PROMPT + (retryNote ? "\n\nYour previous reading did not add up: " + retryNote + ". Re-read every line and amount carefully." : "") }
+    ] }]
+  }, { headers: { "x-api-key": ANTHROPIC_KEY, "anthropic-version": "2023-06-01", "anthropic-beta": "server-side-fallback-2026-07-01", "content-type": "application/json" } });
+  if (resp.data.stop_reason === "refusal") throw new Error("the AI declined to read this PDF");
+  if (resp.data.stop_reason === "max_tokens") throw new Error("statement too long for one reading");
+  var text = (resp.data.content || []).filter(function(b) { return b.type === "text"; }).map(function(b) { return b.text; }).join("");
+  var j = safeJson(text);
+  if (!j) throw new Error("the AI reply was not JSON");
+  return j;
+}
+function pdfToParsed(j) {
+  return {
+    bank: normalizeBank(j.bank), full: String(j.account_number || "").replace(/\D/g, ""),
+    period: j.period_from && j.period_to ? { from: j.period_from, to: j.period_to } : null,
+    opening: j.opening_balance, closing: j.closing_balance,
+    lines: (j.lines || []).map(function(l) {
+      var bank = l.counterparty_bank ? normalizeBank(l.counterparty_bank) : null;
+      var digits = String(l.counterparty_account || "").replace(/\D/g, "") || null;
+      return { date: l.date, time: l.time || "", type: PDF_KINDS[l.kind] || "อื่นๆ", out: l.withdrawal || null, in: l.deposit || null, balance: l.balance,
+        channel: "", desc: l.description || "", counterparty: { bank: bank, digits: digits, name: l.counterparty_name || l.description || "" } };
+    })
+  };
+}
+async function importPdfStatement(buf, info) {
+  if (/payroll|เงินเดือน/i.test(info.name || "")) return { ok: false, skipped: true, error: pdfSkip(info.name) };
+  if (!ANTHROPIC_KEY) return { ok: false, error: "ANTHROPIC_API_KEY is not set — needed to read PDF statements" };
+  var hash = sha(buf.toString("base64"));
+  var st = loadStatements();
+  if (st.pdfSeen && st.pdfSeen[hash]) return Object.assign({ cached: true }, st.pdfSeen[hash]); // same file already read: no second AI call
+  var j, P, r, note = null;
+  for (var attempt = 0; attempt < 2; attempt++) {
+    try { j = await readPdfStatement(buf, note); }
+    catch (e) { return { ok: false, error: "PDF: " + (e.response && e.response.data && e.response.data.error ? e.response.data.error.message : e.message) }; }
+    if (!j.is_statement) { r = { ok: false, skipped: true, error: "PDF is not an account statement (e.g. a debit advice) — not needed" }; break; }
+    P = pdfToParsed(j);
+    if (!P.period) {
+      var hint = info.folderMonth || info.month;
+      var ds = P.lines.map(function(l) { return l.date; }).sort();
+      P.period = hint ? { from: hint + "-01", to: hint + "-" + String(new Date(+hint.slice(0, 4), +hint.slice(5), 0).getDate()).padStart(2, "0") } : { from: ds[0], to: ds[ds.length - 1] };
+    }
+    r = saveParsedStatement(P, "pdf", info, buf, "pdf");
+    if (r.ok || !/balance/.test(r.error || "")) break;
+    note = r.error; // one more careful reading when the numbers don't chain
+  }
+  if (r.ok || r.skipped) {
+    st = loadStatements();
+    if (!st.pdfSeen) st.pdfSeen = {};
+    st.pdfSeen[hash] = { ok: r.ok, skipped: !!r.skipped, kind: r.kind, account: r.account, period: r.period, lines: r.lines, error: r.error };
+    saveStatements(st);
+  }
+  return r;
 }
 
 // ── Matching statement lines ↔ slips ──
@@ -1088,7 +1180,7 @@ function importMessage(r) {
     if (r.kind === "sales_xlsx") return "sales " + r.months.join(", ") + " · " + r.bills + " bills";
     if (r.kind === "petty_xlsx") return "petty cash " + r.branch + " " + r.period.from + " → " + r.period.to + " · " + r.entries + " items";
     if (r.kind === "payroll_csv") return "payroll " + r.month + " · " + r.people + " people · " + baht(r.total) + (r.note ? " · ⚠️ " + r.note : "");
-    return r.account + " " + r.period.from + " → " + r.period.to + " · " + r.lines + " lines";
+    return (r.cached ? "(already read) " : "") + r.account + " " + r.period.from + " → " + r.period.to + " · " + r.lines + " lines" + (r.kind === "pdf" ? " · read by AI, balance checked" : "");
   }
   return r.error || "not read";
 }
@@ -1097,9 +1189,7 @@ function logImport(file, source, r) {
   s.importLog = [{ at: new Date().toISOString(), file: file, source: source, ok: !!r.ok, skipped: !!r.skipped, msg: importMessage(r) }].concat(s.importLog || []).slice(0, 60);
   saveSettings(s);
 }
-function pdfSkip(name) {
-  return /payroll|เงินเดือน/i.test(name) ? "payroll PDF (per person) — not needed, the payroll CSV is used" : "PDF statements (Krungsri / GSB): coming in the next update";
-}
+function pdfSkip(name) { return "payroll PDF (per person) — not needed, the payroll CSV is used"; }
 var driveSyncing = false;
 // full = read every file again (after a fix, or to re-check)
 async function driveSync(full) {
@@ -1121,7 +1211,13 @@ async function driveSync(full) {
       if ((isCsv || isXlsx) && Number(f.size || 0) < 15e6) {
         try { r = await importAny(await driveDownload(f.id), { name: f.name, source: "drive", driveId: f.id, folderMonth: monthFromPath(f.path) }); }
         catch (e) { r = { ok: false, error: e.message }; }
-      } else if (/\.pdf$/i.test(f.name) || f.mimeType === "application/pdf") r = { ok: false, skipped: true, error: pdfSkip(f.name) };
+      } else if (/\.pdf$/i.test(f.name) || f.mimeType === "application/pdf") {
+        if (/payroll|เงินเดือน/i.test(f.name)) r = { ok: false, skipped: true, error: pdfSkip(f.name) };
+        else {
+          try { r = await importAny(await driveDownload(f.id), { name: f.name, source: "drive", driveId: f.id, folderMonth: monthFromPath(f.path) }); }
+          catch (e) { r = { ok: false, error: e.message }; }
+        }
+      }
       else if (f.mimeType === "application/vnd.google-apps.spreadsheet") r = { ok: false, skipped: true, error: "Google Sheets file — keep the original .xlsx / .csv (turn off Drive's 'Convert uploads')" };
       else r = { ok: false, skipped: true, error: "not a statement / report file" };
       results.push(Object.assign({ file: f.path }, r));
@@ -1315,6 +1411,7 @@ function pettyCosts(ym, reg, pnl) {
 
 // read any uploaded / Drive file: xlsx (sales, petty cash) or CSV (statements, payroll)
 async function importAny(buf, info) {
+  if (buf[0] === 0x25 && buf[1] === 0x50 && buf[2] === 0x44 && buf[3] === 0x46) return importPdfStatement(buf, info); // "%PDF"
   if (buf[0] === 0x50 && buf[1] === 0x4B) { // "PK" = xlsx
     var wb = new ExcelJS.Workbook();
     try { await wb.xlsx.load(buf); } catch (e) { return { ok: false, error: "cannot open Excel file: " + e.message }; }
@@ -1326,11 +1423,59 @@ async function importAny(buf, info) {
   return importStatement(decodeText(buf), info);
 }
 
+// ── Daily sales e-mail ("รายงานประจำวัน LIV CLINIC"), sent here by a Google Apps Script in the owner's Gmail ──
+// Only totals per branch: patients, revenue, cash / card / transfer. Used to estimate money coming into accounts.
+const DAILY_DIR = path.join(DATA_DIR, "daily");
+// "152,112.00 บาท" / "25 คน" → number
+function numIn(v) { var m = /-?[\d,]+(?:\.\d+)?/.exec(String(v || "")); return m ? Number(m[0].replace(/,/g, "")) : null; }
+function htmlText(h) { return String(h).replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/\s+/g, " ").trim(); }
+function parseDailyReport(html, subject) {
+  var dm = /(\d{2})\/(\d{2})\/(\d{4})/.exec(subject || "") || /วันที่\s*(\d{2})\/(\d{2})\/(\d{4})/.exec(htmlText(html));
+  if (!dm) return null;
+  var date = dm[3] + "-" + dm[2] + "-" + dm[1];
+  var branches = {};
+  var B = function(name) { return branches[name] || (branches[name] = { patients: null, revenue: null, cash: null, card: null, transfer: null }); };
+  // each section = <h3>title</h3> followed by a table
+  String(html).split(/<h3[^>]*>/i).slice(1).forEach(function(part) {
+    var title = htmlText(part.split(/<\/h3>/i)[0]);
+    var rows = (part.match(/<tr[\s\S]*?<\/tr>/gi) || []).map(function(tr) { return (tr.match(/<t[dh][^>]*>[\s\S]*?<\/t[dh]>/gi) || []).map(htmlText); });
+    if (!rows.length) return;
+    var head = rows[0];
+    rows.slice(1).forEach(function(cells) {
+      var name = cells[0];
+      if (!name || /รวม/.test(name)) return; // total row
+      if (/จำนวนคนไข้/.test(title)) B(name).patients = numIn(cells[1]);
+      else if (/ช่องทาง/.test(title)) head.forEach(function(h, i) {
+        if (/เงินสด/.test(h)) B(name).cash = numIn(cells[i]);
+        else if (/บัตร/.test(h)) B(name).card = numIn(cells[i]);
+        else if (/โอน/.test(h)) B(name).transfer = numIn(cells[i]);
+      });
+      else if (/รายรับแยกสาขา/.test(title)) B(name).revenue = numIn(cells[1]);
+    });
+  });
+  return Object.keys(branches).length ? { date: date, branches: branches } : null;
+}
+function loadDaily(date) { var f = path.join(DAILY_DIR, date + ".json"); return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, "utf8")) : null; }
+
+// which account each kind of sales money lands in, per branch (defaults guessed from the account list; owner can change)
+var SALES_CHANNELS = ["transfer", "card", "cash"];
+function acctKeyOf(a) { return a.bank + "_" + a.last4; }
+function salesRouting(reg) {
+  var saved = reg.salesRouting || {}, out = {};
+  reg.branches.forEach(function(b) {
+    var mine = reg.accounts.filter(function(a) { return a.branch === b && (a.type === "company" || a.type === "petty_cash"); });
+    var pick = function(bank) { var a = mine.find(function(x) { return x.bank === bank; }); return a ? acctKeyOf(a) : null; };
+    var guess = { transfer: pick("KBank"), card: pick("Krungsri") || pick("KBank"), cash: pick("GSB"), cardFeePct: 0 };
+    out[b] = Object.assign(guess, saved[b] || {});
+  });
+  return out;
+}
+
 // ── Rough account balances: last statement closing − slips paid out since (+ our own transfers in) ──
 // Money coming in after the statement (sales, deposits) is not known until the next statement, so this runs low.
 function balanceEstimate(nowMs) {
   var today = bkkNow(nowMs).date;
-  var reg = loadAccounts(), st = loadStatements(), all = loadPayments();
+  var reg = loadAccounts(), st = loadStatements(), all = loadPayments(), pnl = loadPnl(), routing = salesRouting(reg);
   var rows = [], total = 0, counted = 0;
   reg.accounts.forEach(function(a) {
     if (a.type !== "company" && a.type !== "petty_cash") return;
@@ -1346,9 +1491,27 @@ function balanceEstimate(nowMs) {
       if (findAccount(reg, p.bank_from, p.account_from) === a) { paid += amt; paidN++; }
       else if (findAccount(reg, p.bank_to, p.account_to) === a) { got += amt; gotN++; }
     });
-    var est = round2(base.closing - paid + got);
+    // sales money for this account from the daily reports, days after the statement up to yesterday
+    var sales = 0, salesDays = 0, key = acctKeyOf(a);
+    if (fs.existsSync(DAILY_DIR)) fs.readdirSync(DAILY_DIR).forEach(function(fn) {
+      var d = fn.slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}\.json$/.test(fn) || d <= base.period.to || d >= today) return;
+      var rep = loadDaily(d), counted0 = false;
+      Object.keys(rep.branches).forEach(function(raw) {
+        var b = mapPosBranch(raw, reg, pnl), r = b && routing[b];
+        if (!r) return;
+        SALES_CHANNELS.forEach(function(ch) {
+          var v = rep.branches[raw][ch];
+          if (r[ch] !== key || !(v > 0)) return;
+          sales += ch === "card" ? v * (1 - (Number(r.cardFeePct) || 0) / 100) : v;
+          counted0 = true;
+        });
+      });
+      if (counted0) salesDays++;
+    });
+    var est = round2(base.closing - paid + got + sales);
     total += est; counted++;
-    rows.push({ label: acctLabelOf(a), base: base.closing, baseDate: base.period.to, paid: round2(paid), paidN: paidN, got: round2(got), gotN: gotN, estimate: est });
+    rows.push({ label: acctLabelOf(a), base: base.closing, baseDate: base.period.to, paid: round2(paid), paidN: paidN, got: round2(got), gotN: gotN, sales: round2(sales), salesDays: salesDays, estimate: est });
   });
   return { date: today, rows: rows, total: round2(total), counted: counted };
 }
@@ -1362,11 +1525,14 @@ function balanceText(nowMs) {
   B.rows.forEach(function(r) {
     if (r.base === null) { L.push("• " + r.label + ": — ยังไม่มี statement"); return; }
     L.push("• " + r.label + ": " + baht(r.estimate));
-    L.push("   (statement " + thShortDate(r.baseDate) + " " + baht(r.base) + (r.paidN ? " − สลิป " + r.paidN + " รายการ " + baht(r.paid) : "") + (r.gotN ? " + โอนเข้าจากบัญชีเรา " + baht(r.got) : "") + ")");
+    L.push("   (statement " + thShortDate(r.baseDate) + " " + baht(r.base) + (r.paidN ? " − สลิป " + r.paidN + " รายการ " + baht(r.paid) : "") + (r.gotN ? " + โอนเข้าจากบัญชีเรา " + baht(r.got) : "") +
+      (r.salesDays ? " + ยอดขายเข้า " + r.salesDays + " วัน " + baht(r.sales) : "") + ")");
   });
   if (!B.rows.length) L.push("ยังไม่มีบัญชีในระบบ");
   L.push("🏦 รวม " + B.counted + " บัญชีที่มี statement: " + baht(B.total));
-  L.push("⚠️ นับเฉพาะเงินออกตามสลิป ยังไม่รวมเงินเข้าหลังวันที่ statement (ยอดขาย เงินฝาก) — ยอดจริงน่าจะสูงกว่านี้");
+  L.push(B.rows.some(function(r) { return r.salesDays; })
+    ? "ℹ️ เงินเข้า = ยอดขายจากรายงานประจำวัน (บัตรหักค่าธรรมเนียมตามที่ตั้งไว้) · ยังไม่รวมเงินเข้าอื่น ๆ — เป็นยอดคร่าว ๆ"
+    : "⚠️ นับเฉพาะเงินออกตามสลิป ยังไม่รวมเงินเข้าหลังวันที่ statement (ยอดขาย เงินฝาก) — ยอดจริงน่าจะสูงกว่านี้");
   return L.join("\n");
 }
 
@@ -2445,6 +2611,18 @@ app.get("/api/slips", auth, function(req, res) {
   }));
 });
 
+// ── Daily sales e-mail from the Apps Script (header x-report-token = DAILY_REPORT_TOKEN) ──
+app.post("/api/daily-report", function(req, res) {
+  var want = process.env.DAILY_REPORT_TOKEN || "", got = String(req.headers["x-report-token"] || "");
+  if (!want) return res.status(503).json({ error: "DAILY_REPORT_TOKEN is not set on the server" });
+  if (got.length !== want.length || !crypto.timingSafeEqual(Buffer.from(got), Buffer.from(want))) return res.status(401).json({ error: "wrong token" });
+  var r = parseDailyReport((req.body && req.body.html) || "", (req.body && req.body.subject) || "");
+  if (!r) return res.status(422).json({ error: "could not read the report (no date or no branch rows)" });
+  if (!fs.existsSync(DAILY_DIR)) fs.mkdirSync(DAILY_DIR, { recursive: true });
+  fs.writeFileSync(path.join(DAILY_DIR, r.date + ".json"), JSON.stringify(Object.assign({ receivedAt: new Date().toISOString() }, r), null, 2));
+  res.json({ ok: true, date: r.date, branches: Object.keys(r.branches) });
+});
+
 // ── Bank statements & payroll ──
 // upload one file (CSV) from the web app: { name, data: base64, month?: "YYYY-MM" for payroll }
 app.post("/api/statements/upload", auth, function(req, res) {
@@ -2452,7 +2630,6 @@ app.post("/api/statements/upload", auth, function(req, res) {
     var b = req.body || {};
     var buf = Buffer.from(String(b.data || "").replace(/^data:[^,]*,/, ""), "base64");
     if (!buf.length) return res.status(400).json({ error: "empty file" });
-    if (/\.pdf$/i.test(b.name || "")) { var sk = { ok: false, skipped: true, error: pdfSkip(b.name) }; logImport(b.name, "upload", sk); return res.json(sk); }
     importAny(buf, { name: b.name, source: "upload", month: b.month }).then(function(r) { logImport(b.name, "upload", r); res.json(r); })
       .catch(function(e) { logImport(b.name, "upload", { ok: false, error: e.message }); res.status(500).json({ error: e.message }); });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -2621,6 +2798,9 @@ app.post("/api/pnl/month", auth, function(req, res) {
 // ── Accounts / branches / aliases ──
 app.get("/api/accounts", auth, function(req, res) {
   var reg = syncAccounts();
+  reg.salesRoutingResolved = salesRouting(reg);
+  var dl = fs.existsSync(DAILY_DIR) ? fs.readdirSync(DAILY_DIR).filter(function(f) { return /\.json$/.test(f); }).sort() : [];
+  reg.dailyReports = { count: dl.length, last: dl.length ? dl[dl.length - 1].slice(0, 10) : null, tokenSet: !!process.env.DAILY_REPORT_TOKEN };
   var counts = {};
   loadPayments().forEach(function(p) { var a = findAccount(reg, p.bank_from, p.account_from); if (a) counts[a.bank + "_" + a.last4] = (counts[a.bank + "_" + a.last4] || 0) + 1; });
   res.json(Object.assign({}, reg, { accounts: reg.accounts.map(function(a) {
@@ -2655,6 +2835,16 @@ app.post("/api/accounts", auth, function(req, res) {
     };
   }).filter(Boolean);
   var reg = { branches: branches, aliases: aliases, accounts: accounts };
+  var keys = accounts.map(acctKeyOf);
+  if (b.salesRouting && typeof b.salesRouting === "object") {
+    reg.salesRouting = {};
+    Object.keys(b.salesRouting).forEach(function(br) {
+      if (branches.indexOf(br) === -1) return;
+      var r = b.salesRouting[br] || {}, o = { cardFeePct: Math.max(0, Math.min(20, Number(r.cardFeePct) || 0)) };
+      SALES_CHANNELS.forEach(function(ch) { o[ch] = keys.indexOf(r[ch]) !== -1 ? r[ch] : null; });
+      reg.salesRouting[br] = o;
+    });
+  } else if (loadAccounts().salesRouting) reg.salesRouting = loadAccounts().salesRouting;
   saveAccounts(reg);
   res.json(reg);
 });
@@ -3130,4 +3320,4 @@ if (require.main === module) {
 }
 // exported for offline test scripts only
 module.exports = { app: app, client: client, classify: classify, loadAccounts: loadAccounts, checkMonth: checkMonth, monthTotals: monthTotals, makeReport: makeReport, scheduleTick: scheduleTick, linkSuggestions: linkSuggestions, nameMatchesAlias: nameMatchesAlias, readinessText: readinessText, reportReadyText: reportReadyText, suggestYearFix: suggestYearFix, suspectDates: suspectDates, duplicateOf: duplicateOf, similarToAccount: similarToAccount, correctedName: correctedName, pnlMonth: pnlMonth, loadPnl: loadPnl,
-  importStatement: importStatement, importAny: importAny, balanceEstimate: balanceEstimate, balanceText: balanceText, pnlReadiness: pnlReadiness, overviewText: overviewText, reconMonth: reconMonth, payrollPlan: payrollPlan, applyPayroll: applyPayroll, driveSync: driveSync, parseCounterparty: parseCounterparty, loadStatements: loadStatements };
+  importStatement: importStatement, importAny: importAny, parseDailyReport: parseDailyReport, salesRouting: salesRouting, balanceEstimate: balanceEstimate, balanceText: balanceText, pnlReadiness: pnlReadiness, overviewText: overviewText, reconMonth: reconMonth, payrollPlan: payrollPlan, applyPayroll: applyPayroll, driveSync: driveSync, parseCounterparty: parseCounterparty, loadStatements: loadStatements };
