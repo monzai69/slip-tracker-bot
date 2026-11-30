@@ -1279,6 +1279,7 @@ function renderRouting() {
   var D = ACCTS.dailyReports || {};
   document.getElementById("routingBox").innerHTML =
     '<div class="small" style="margin-bottom:8px">📨 Daily sales e-mails: '+(D.count ? D.count+' day(s), last '+esc(D.last) : (D.tokenSet ? 'none received yet' : 'not connected — see SETUP_DAILY_REPORT.md'))+'</div>'+
+    ((D.missing||[]).length ? '<div class="warn" style="margin-bottom:8px">⚠️ Not received yet: '+D.missing.map(esc).join(", ")+' — the script sends missed ones on its next run (01:00–02:00), or run sendDailyReports in script.google.com</div>' : '')+
     Object.keys(R).map(function(b){
       var r = R[b];
       return '<div class="rdy-title mt">🏢 '+esc(b)+'</div><div class="acct-row">'+

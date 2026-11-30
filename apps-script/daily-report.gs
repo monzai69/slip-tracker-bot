@@ -1,6 +1,7 @@
 // Slip Tracker — send the clinic's daily e-mail ("รายงานประจำวัน LIV CLINIC") to the app.
-// Runs in the Gmail account that receives the report, every hour. Only touches e-mails from SENDER
-// with that subject; each one sent is labelled so it is sent once. Setup: SETUP_DAILY_REPORT.md
+// Runs in the Gmail account that receives the report, once a night between 01:00 and 02:00 (the
+// e-mail comes at 00:25). Only touches e-mails from SENDER with that subject; each one sent is
+// labelled, so a night that fails is caught up the next night. Setup: SETUP_DAILY_REPORT.md
 var SENDER = 'support@medisense.cloud';
 var SUBJECT = 'รายงานประจำวัน LIV CLINIC';
 var LABEL = 'slip-tracker-sent';
@@ -29,11 +30,14 @@ function sendDailyReports() {
   });
 }
 
-// Run once: sends the last 45 days now and checks every hour from then on.
+// Run once: sends the last 45 days now, then every night between 01:00 and 02:00 (Bangkok time).
 function setup() {
+  if (Session.getScriptTimeZone() !== 'Asia/Bangkok') {
+    throw new Error('Set Project Settings → Time zone to (GMT+07:00) Bangkok, then run setup again');
+  }
   ScriptApp.getProjectTriggers().forEach(function (t) {
     if (t.getHandlerFunction() === 'sendDailyReports') ScriptApp.deleteTrigger(t);
   });
-  ScriptApp.newTrigger('sendDailyReports').timeBased().everyHours(1).create();
+  ScriptApp.newTrigger('sendDailyReports').timeBased().everyDays(1).atHour(1).create();
   sendDailyReports();
 }

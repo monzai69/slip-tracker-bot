@@ -1455,6 +1455,19 @@ function parseDailyReport(html, subject) {
   });
   return Object.keys(branches).length ? { date: date, branches: branches } : null;
 }
+// days in the last week (since the first report ever received) whose daily e-mail has not arrived, up to yesterday
+function missingDailyDates(today) {
+  if (!fs.existsSync(DAILY_DIR)) return [];
+  var have = {}, first = null;
+  fs.readdirSync(DAILY_DIR).forEach(function(f) { var d = f.slice(0, 10); if (/^\d{4}-\d{2}-\d{2}\.json$/.test(f)) { have[d] = true; if (!first || d < first) first = d; } });
+  if (!first) return [];
+  var out = [];
+  for (var i = 7; i >= 1; i--) {
+    var d = new Date(Date.parse(today + "T00:00:00Z") - i * 86400000).toISOString().slice(0, 10);
+    if (d >= first && !have[d]) out.push(d);
+  }
+  return out;
+}
 function loadDaily(date) { var f = path.join(DAILY_DIR, date + ".json"); return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, "utf8")) : null; }
 
 // which account each kind of sales money lands in, per branch (defaults guessed from the account list; owner can change)
@@ -2221,6 +2234,14 @@ async function scheduleTick(nowMs) {
         if (rm === 12) { ry++; rm = 1; } else rm++;
       }
     }
+    // daily sales e-mail should be in by ~01:00 — at 09:00 say once if yesterday's (or another day this week) is missing
+    var sd = loadSchedule(), miss = missingDailyDates(t.date);
+    if (slot !== null && miss.length && sd.dailyAlert !== t.date) {
+      await pushText(to, "⚠️ รายงานประจำวัน LIV CLINIC ยังไม่เข้าระบบ: " + miss.map(thShortDate).join(", ") +
+        "\nเช็ก: อีเมลมาที่ Gmail ไหม · script.google.com → Executions มี error ไหม" +
+        "\nสคริปต์ส่งฉบับที่ค้างให้เองรอบตีหนึ่งคืนนี้ หรือกด Run sendDailyReports ตอนนี้ได้");
+      sd = loadSchedule(); sd.dailyAlert = t.date; saveSchedule(sd);
+    }
     // balances: once a month from the 5th (days 5–10 in case the server was down), daytime only
     var sb = loadSchedule();
     if (!sb.balance) sb.balance = {};
@@ -2800,7 +2821,7 @@ app.get("/api/accounts", auth, function(req, res) {
   var reg = syncAccounts();
   reg.salesRoutingResolved = salesRouting(reg);
   var dl = fs.existsSync(DAILY_DIR) ? fs.readdirSync(DAILY_DIR).filter(function(f) { return /\.json$/.test(f); }).sort() : [];
-  reg.dailyReports = { count: dl.length, last: dl.length ? dl[dl.length - 1].slice(0, 10) : null, tokenSet: !!process.env.DAILY_REPORT_TOKEN };
+  reg.dailyReports = { count: dl.length, last: dl.length ? dl[dl.length - 1].slice(0, 10) : null, tokenSet: !!process.env.DAILY_REPORT_TOKEN, missing: missingDailyDates(bkkNow().date) };
   var counts = {};
   loadPayments().forEach(function(p) { var a = findAccount(reg, p.bank_from, p.account_from); if (a) counts[a.bank + "_" + a.last4] = (counts[a.bank + "_" + a.last4] || 0) + 1; });
   res.json(Object.assign({}, reg, { accounts: reg.accounts.map(function(a) {
@@ -3320,4 +3341,4 @@ if (require.main === module) {
 }
 // exported for offline test scripts only
 module.exports = { app: app, client: client, classify: classify, loadAccounts: loadAccounts, checkMonth: checkMonth, monthTotals: monthTotals, makeReport: makeReport, scheduleTick: scheduleTick, linkSuggestions: linkSuggestions, nameMatchesAlias: nameMatchesAlias, readinessText: readinessText, reportReadyText: reportReadyText, suggestYearFix: suggestYearFix, suspectDates: suspectDates, duplicateOf: duplicateOf, similarToAccount: similarToAccount, correctedName: correctedName, pnlMonth: pnlMonth, loadPnl: loadPnl,
-  importStatement: importStatement, importAny: importAny, parseDailyReport: parseDailyReport, salesRouting: salesRouting, balanceEstimate: balanceEstimate, balanceText: balanceText, pnlReadiness: pnlReadiness, overviewText: overviewText, reconMonth: reconMonth, payrollPlan: payrollPlan, applyPayroll: applyPayroll, driveSync: driveSync, parseCounterparty: parseCounterparty, loadStatements: loadStatements };
+  importStatement: importStatement, importAny: importAny, parseDailyReport: parseDailyReport, missingDailyDates: missingDailyDates, salesRouting: salesRouting, balanceEstimate: balanceEstimate, balanceText: balanceText, pnlReadiness: pnlReadiness, overviewText: overviewText, reconMonth: reconMonth, payrollPlan: payrollPlan, applyPayroll: applyPayroll, driveSync: driveSync, parseCounterparty: parseCounterparty, loadStatements: loadStatements };
