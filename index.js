@@ -1011,13 +1011,17 @@ function reconMonth(y, m) {
   var mt = matchLines(lines, slips, reg);
   var byId = {};
   all.forEach(function(p) { byId[p.id] = p; });
-  var out = { ym: ym, accounts: [], noSlip: [], notInStatement: [], missingStatements: [], counts: { matched: 0, internal: 0, noSlip: 0, resolved: 0 } };
+  var out = { ym: ym, accounts: [], noSlip: [], notInStatement: [], ownTransfer: [], missingStatements: [], counts: { matched: 0, internal: 0, noSlip: 0, resolved: 0 } };
   var monthLines = lines.filter(function(l) { return l.date.slice(0, 7) === ym; });
   monthLines.forEach(function(l) {
     var sid = mt.byLine[l.id];
     if (l.out > 0) {
       if (l.resolved && l.resolved.how === "ignored") { l.status = "ignored"; out.counts.resolved++; }
-      else if (sid) { l.status = "matched"; l.slip = byId[sid] ? { id: sid, display_id: showId(byId[sid]) } : { id: sid }; out.counts.matched++; }
+      else if (sid) {
+        l.status = "matched"; l.slip = byId[sid] ? { id: sid, display_id: showId(byId[sid]) } : { id: sid }; out.counts.matched++;
+        var own = counterpartyAccount(reg, l);
+        if (own && byId[sid] && classify(byId[sid], reg).kind === "expense") out.ownTransfer.push({ slipId: sid, to: acctLabelOf(own) });
+      }
       else if (counterpartyAccount(reg, l)) { l.status = "internal"; out.counts.internal++; }
       else {
         l.status = "noSlip"; out.counts.noSlip++;
@@ -1048,6 +1052,9 @@ function reconMonth(y, m) {
       sales: sum(function(l) { return l.in && /ขาย|sale/i.test(l.type) ? l.in : 0; }),
       matched: ls.filter(function(l) { return l.status === "matched"; }).length,
       internal: ls.filter(function(l) { return l.status === "internal"; }).length,
+      // bank truth: money to our own accounts is a transfer, whatever the matched slip says
+      internalOut: sum(function(l) { return l.status === "internal" || (l.status === "matched" && (counterpartyAccount(reg, l) || (byId[mt.byLine[l.id]] && classify(byId[mt.byLine[l.id]], reg).kind !== "expense"))) ? l.out : 0; }),
+      ignoredOut: sum(function(l) { return l.status === "ignored" ? l.out : 0; }),
       noSlip: ls.filter(function(l) { return l.status === "noSlip"; }).length };
     out.accounts.push(info);
     if (cov !== "full" && withFiles[a.full] <= ym + "-31") out.missingStatements.push(info.label + (cov === "partial" ? " (part of the month only)" : ""));
@@ -2646,7 +2653,9 @@ app.get("/api/slips", auth, function(req, res) {
   var list = loadPayments();
   var year = parseInt(req.query.year), month = parseInt(req.query.month);
   if (year && month) {
+    var wantYm = ymKey(year, month);
     list = list.filter(function(p) {
+      if (req.query.by === "cost" && p.cost_month) return p.cost_month === wantYm;
       if (!p.transaction_date) return req.query.nodate === "1";
       var d = parseISO(p.transaction_date);
       return d.getFullYear() === year && d.getMonth()+1 === month;
@@ -2670,6 +2679,44 @@ app.get("/api/slips", auth, function(req, res) {
       linkedDisplay: p.linked_to ? (function() { var e = all.find(function(q) { return String(q.id) === String(p.linked_to); }); return e ? showId(e) : null; })() : null
     } });
   }));
+});
+
+// ── Stats: check slip totals against bank statements (by transfer date, like the statement) ──
+function statsRecon(y, m) {
+  var ym = ymKey(y, m), reg = loadAccounts(), all = loadPayments();
+  var rc = reconMonth(y, m);
+  var monthSlips = all.filter(function(p) { return (p.transaction_date || "").slice(0, 7) === ym && classify(p, reg).kind === "expense"; });
+  var slipInfo = function(id) {
+    var p = all.find(function(q) { return String(q.id) === String(id); });
+    return p ? { id: p.id, display_id: showId(p), date: p.transaction_date, amount: Number(p.amount) || 0, recipient: p.recipient_name || "", category: classify(p, reg).category || p.category || "", from: (p.bank_from || "") + " ****" + (p.account_from || "") } : { id: id };
+  };
+  var counted = {};
+  var accounts = rc.accounts.map(function(a) {
+    var acct = reg.accounts.find(function(x) { return x.full === a.full && x.bank === a.bank; });
+    var internalOut = a.internalOut, ignored = a.ignoredOut;
+    var mine = monthSlips.filter(function(p) { return findAccount(reg, p.bank_from, p.account_from) === acct; });
+    mine.forEach(function(p) { counted[p.id] = true; });
+    var slipsTotal = round2(mine.reduce(function(s, p) { return s + (Number(p.amount) || 0); }, 0));
+    var stmtExpense = round2(a.moneyOut - internalOut - ignored);
+    return { label: a.label, coverage: a.coverage, moneyOut: a.moneyOut, internalOut: internalOut, ignored: ignored, stmtExpense: stmtExpense, slips: mine.length, slipsTotal: slipsTotal, diff: round2(slipsTotal - stmtExpense), noSlip: a.noSlip };
+  });
+  var unchecked = monthSlips.filter(function(p) { return !counted[p.id]; });
+  var byAcct = {};
+  unchecked.forEach(function(p) {
+    var a = findAccount(reg, p.bank_from, p.account_from), k = a ? acctLabelOf(a) : ((p.bank_from || "?") + " ****" + (p.account_from || "????") + " (not in account list)");
+    if (!byAcct[k]) byAcct[k] = { label: k, slips: 0, total: 0 };
+    byAcct[k].slips++; byAcct[k].total = round2(byAcct[k].total + (Number(p.amount) || 0));
+  });
+  return { ym: ym, accounts: accounts,
+    noStatement: Object.values(byAcct).sort(function(a, b) { return b.total - a.total; }),
+    ownTransfer: rc.ownTransfer.map(function(x) { return Object.assign(slipInfo(x.slipId), { to: x.to }); }),
+    notInStatement: rc.notInStatement.map(slipInfo),
+    noSlip: rc.noSlip.map(function(l) { return { date: l.date, amount: l.out, account: l.bank + " " + l.account, desc: l.desc || l.type || "" }; }),
+    missingStatements: rc.missingStatements };
+}
+app.get("/api/stats/recon", auth, function(req, res) {
+  var pm = prevMonthOf(bkkNow().y, bkkNow().m);
+  res.json(statsRecon(parseInt(req.query.year) || pm.y, parseInt(req.query.month) || pm.m));
 });
 
 // ── Daily sales e-mail from the Apps Script (header x-report-token = DAILY_REPORT_TOKEN) ──
@@ -3385,5 +3432,5 @@ if (require.main === module) {
   });
 }
 // exported for offline test scripts only
-module.exports = { app: app, client: client, classify: classify, loadAccounts: loadAccounts, checkMonth: checkMonth, monthTotals: monthTotals, makeReport: makeReport, scheduleTick: scheduleTick, linkSuggestions: linkSuggestions, nameMatchesAlias: nameMatchesAlias, readinessText: readinessText, reportReadyText: reportReadyText, suggestYearFix: suggestYearFix, suspectDates: suspectDates, duplicateOf: duplicateOf, similarToAccount: similarToAccount, correctedName: correctedName, pnlMonth: pnlMonth, loadPnl: loadPnl,
+module.exports = { statsRecon: statsRecon, app: app, client: client, classify: classify, loadAccounts: loadAccounts, checkMonth: checkMonth, monthTotals: monthTotals, makeReport: makeReport, scheduleTick: scheduleTick, linkSuggestions: linkSuggestions, nameMatchesAlias: nameMatchesAlias, readinessText: readinessText, reportReadyText: reportReadyText, suggestYearFix: suggestYearFix, suspectDates: suspectDates, duplicateOf: duplicateOf, similarToAccount: similarToAccount, correctedName: correctedName, pnlMonth: pnlMonth, loadPnl: loadPnl,
   importStatement: importStatement, importAny: importAny, parseDailyReport: parseDailyReport, monthFromPath: monthFromPath, isBeforeReadFrom: isBeforeReadFrom, missingDailyDates: missingDailyDates, salesRouting: salesRouting, balanceEstimate: balanceEstimate, balanceText: balanceText, pnlReadiness: pnlReadiness, overviewText: overviewText, reconMonth: reconMonth, payrollPlan: payrollPlan, applyPayroll: applyPayroll, driveSync: driveSync, parseCounterparty: parseCounterparty, loadStatements: loadStatements };

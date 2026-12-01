@@ -237,10 +237,16 @@ textarea{width:100%;padding:10px;border:1px solid var(--border);border-radius:10
   <!-- STATS -->
   <div class="view hidden" id="view-stats">
     <div class="row"><select id="statsMonth" onchange="loadStats()" style="flex:1"></select><select id="statsBranch" onchange="loadStats()" style="flex:1"></select></div>
-    <div class="small mt">🔁 Internal transfers are not counted. Split expenses count only their branch's share.</div>
+    <div class="row mt"><select id="statsBy" onchange="statsBySave();loadStats()" style="flex:1">
+      <option value="date">📅 Month = transfer date on the slip</option>
+      <option value="cost">🧾 Month = cost month (same as P&amp;L)</option>
+    </select></div>
+    <div class="small mt">🔁 Internal transfers are not counted. Split expenses count only their branch's share. Tap a category to see its transactions.</div>
     <div class="section-title">📊 Spending by category</div>
     <div id="statsBars"></div>
     <div id="statsTableWrap" class="mt"></div>
+    <div class="section-title mt">🏦 Check against bank statements</div>
+    <div class="card" id="statsRecon"><div class="small">Loading…</div></div>
     <div class="section-title mt">🤖 Auto-categorize</div>
     <div class="card">
       <div class="small">AI assigns a category to every uncategorized transaction in the selected month (1 cheap text call, no images). You can correct any of them afterwards.</div>
@@ -686,6 +692,7 @@ function initMonthPickers() {
     dm.appendChild(dop);
   }
   dm.selectedIndex = 1; // last month
+  try { var sb = localStorage.getItem("st_stats_by"); if (sb === "cost" || sb === "date") document.getElementById("statsBy").value = sb; } catch (e) {}
   var sm = document.getElementById("statsMonth");
   sm.innerHTML = "";
   for (var si=0; si<14; si++) {
@@ -1179,8 +1186,8 @@ function statsAgg(list, branch) {
       if (amt <= 0) return;
     }
     var k = c.category || p.category || "Uncategorized";
-    if (!agg[k]) agg[k] = { count: 0, sum: 0 };
-    agg[k].count++; agg[k].sum += amt;
+    if (!agg[k]) agg[k] = { count: 0, sum: 0, items: [] };
+    agg[k].count++; agg[k].sum += amt; agg[k].items.push({ p: p, amt: amt });
   });
   return agg;
 }
@@ -1190,19 +1197,72 @@ function fillBranchSelect() {
   sel.innerHTML = '<option value="all">🏢 All branches</option>' + BRANCHES.map(function(b){ return '<option value="'+esc(b)+'">'+esc(b)+'</option>'; }).join("");
   sel.value = (cur === "all" || BRANCHES.indexOf(cur) !== -1) ? cur : "all";
 }
+var STATS_CUR = {}, STATS_KEYS = [], STATS_FLAG = {};
+function statsBySave() { try { localStorage.setItem("st_stats_by", document.getElementById("statsBy").value); } catch (e) {} }
+function statsOpenSlip(id) {
+  var hit = null;
+  STATS_KEYS.forEach(function(k){ STATS_CUR[k].items.forEach(function(x){ if (String(x.p.id)===String(id)) hit = x.p; }); });
+  if (hit) rdyCache(hit);
+  openSlipView(hit ? hit.id : id);
+}
+function statsToggle(i) {
+  var el = document.getElementById("statsDet"+i);
+  if (el) el.classList.toggle("hidden");
+}
+function statsDetail(k) {
+  return STATS_CUR[k].items.slice().sort(function(a,b){ return b.amt - a.amt; }).map(function(x){
+    var p = x.p, c = p._cls || {}, f = STATS_FLAG[String(p.id)] || "";
+    return '<div class="small" style="padding:4px 0;border-bottom:1px solid #eee">'+
+      '<a href="#" onclick="statsOpenSlip('+JSON.stringify(p.id).replace(/"/g,"&quot;")+');return false">#'+esc(p.display_id||p.id)+'</a> · '+esc(p.transaction_date||"no date")+
+      ' · <b>'+fmtB(x.amt)+'</b>'+(x.amt !== Number(p.amount) ? ' (of '+fmtB(p.amount)+')' : '')+
+      '<br>'+esc(c.fromAcct || ((p.bank_from||"?")+" ****"+(p.account_from||"????")))+' → '+esc(p.recipient_name||"?")+(p.purpose?' · '+esc(p.purpose):'')+
+      (c.duplicateOf ? '<br><span style="color:#C62828">⚠️ looks like a duplicate of #'+esc(c.duplicateOf)+'</span>' : '')+
+      (f ? '<br><span style="color:#C62828">'+f+'</span>' : '')+'</div>';
+  }).join("");
+}
+function renderStatsRecon(d, by) {
+  var el = document.getElementById("statsRecon");
+  STATS_FLAG = {};
+  (d.ownTransfer||[]).forEach(function(x){ STATS_FLAG[String(x.id)] = "🔁 statement shows this went to our own account "+esc(x.to)+" — should it be an internal transfer?"; });
+  (d.notInStatement||[]).forEach(function(x){ STATS_FLAG[String(x.id)] = "❓ not found in the bank statement (duplicate? wrong account or amount?)"; });
+  var link = function(x){ return '<a href="#" onclick="statsOpenSlip('+JSON.stringify(x.id).replace(/"/g,"&quot;")+');return false">#'+esc(x.display_id||x.id)+'</a>'; };
+  var h = '<div class="small">Whole company, '+esc(d.ym)+', by transfer date (statements are by date)'+(by==="cost"?' — the table above uses cost month, so totals can differ a little':'')+'.</div>';
+  if (d.accounts.length) {
+    h += '<div style="overflow-x:auto;margin-top:8px"><table class="stats-table" style="font-size:13px"><tr><th>Account</th><th>Spent (bank)</th><th>Slips</th><th>Diff</th></tr>'+
+      d.accounts.map(function(a){
+        var ok = Math.abs(a.diff) < 1;
+        return '<tr><td>'+esc(a.label)+(a.coverage!=="full"?'<div class="small">'+(a.coverage==="partial"?"◐ part of month":"❌ no statement")+'</div>':'')+'</td><td class="num"><b>'+fmtB(a.stmtExpense)+'</b><div class="small">out '+fmtB(a.moneyOut)+'<br>− own '+fmtB(a.internalOut+a.ignored)+'</div></td><td class="num">'+fmtB(a.slipsTotal)+'<div class="small">'+a.slips+' slips</div></td><td class="num" style="color:'+(ok?"#1B8A4C":"#C62828")+'">'+(ok?"✅":(a.diff>0?"+":"")+fmtB(a.diff))+'</td></tr>';
+      }).join("")+'</table></div>'+
+      '<div class="small mt">Spent (bank) = money out in the statement − transfers to our own accounts (and lines you set aside) · Diff + = slips more than the bank paid out (duplicate or wrong account) · Diff − = bank paid out more than the slips (slip missing). Small differences can come from payments on the first/last day of the month.</div>';
+  } else h += '<div class="small mt">No bank statements for this month yet — nothing to check against.</div>';
+  if (d.ownTransfer.length) h += '<div class="rdy-title mt">🔁 Counted as expense, but the bank says it went to our own account ('+d.ownTransfer.length+')</div>'+
+    d.ownTransfer.map(function(x){ return '<div class="small">'+link(x)+' · '+esc(x.date)+' · <b>'+fmtB(x.amount)+'</b> · '+esc(x.category||"no category")+' → '+esc(x.to)+'</div>'; }).join("");
+  if (d.notInStatement.length) h += '<div class="rdy-title mt">❓ Slips not found in the statement ('+d.notInStatement.length+')</div>'+
+    d.notInStatement.map(function(x){ return '<div class="small">'+link(x)+' · '+esc(x.date)+' · <b>'+fmtB(x.amount)+'</b> · '+esc(x.from)+' → '+esc(x.recipient)+' · '+esc(x.category||"no category")+'</div>'; }).join("");
+  if (d.noSlip.length) h += '<div class="rdy-title mt">📄 Paid out with no slip: '+d.noSlip.length+' · '+fmtB(d.noSlip.reduce(function(s,l){ return s+l.amount; },0))+'</div><div class="small">Fix them in Report → Check readiness.</div>';
+  if (d.noStatement.length) h += '<div class="rdy-title mt">⏸ Slips from accounts with no statement (not checked)</div>'+
+    d.noStatement.map(function(a){ return '<div class="small">'+esc(a.label)+' · '+a.slips+' slips · '+fmtB(a.total)+'</div>'; }).join("");
+  if (d.missingStatements.length) h += '<div class="small mt">⚠️ Statement missing: '+esc(d.missingStatements.join(", "))+'</div>';
+  el.innerHTML = h;
+}
 function loadStats() {
   var v = document.getElementById("statsMonth").value.split("-");
   var y = +v[0], m = +v[1];
   var py = m === 1 ? y - 1 : y, pm = m === 1 ? 12 : m - 1;
+  var by = document.getElementById("statsBy").value || "date";
+  var q = by === "cost" ? "&by=cost" : "";
   Promise.all([
-    api("GET","/api/slips?year="+y+"&month="+m),
-    api("GET","/api/slips?year="+py+"&month="+pm)
+    api("GET","/api/slips?year="+y+"&month="+m+q),
+    api("GET","/api/slips?year="+py+"&month="+pm+q),
+    api("GET","/api/stats/recon?year="+y+"&month="+m)
   ]).then(function(r) {
+    renderStatsRecon(r[2], by);
     var br = document.getElementById("statsBranch").value || "all";
     var cur = statsAgg(r[0], br), prev = statsAgg(r[1], br);
     var curCount = 0; Object.keys(cur).forEach(function(k){ curCount += cur[k].count; });
     var total = 0; Object.keys(cur).forEach(function(k){ total += cur[k].sum; });
     var keys = Object.keys(cur).sort(function(a,b){ return cur[b].sum - cur[a].sum; });
+    STATS_CUR = cur; STATS_KEYS = keys;
     var maxSum = keys.length ? cur[keys[0]].sum : 0;
     // bars
     document.getElementById("statsBars").innerHTML = keys.length ? keys.map(function(k) {
@@ -1212,7 +1272,7 @@ function loadStats() {
         '<div class="bar-amt">฿'+cur[k].sum.toLocaleString("th-TH")+'</div></div>';
     }).join("") : '<div class="empty small">No transactions this month</div>';
     // table with prev-month comparison
-    var rowsHtml = keys.map(function(k) {
+    var rowsHtml = keys.map(function(k, ki) {
       var pct = total > 0 ? (cur[k].sum/total*100).toFixed(1)+"%" : "-";
       var pv = prev[k] ? prev[k].sum : 0;
       var delta;
@@ -1222,7 +1282,9 @@ function loadStats() {
         var col = ch > 0 ? "#C62828" : "#1B8A4C";
         delta = '<span style="color:'+col+'">'+(ch>0?"▲":"▼")+" "+Math.abs(ch).toFixed(0)+"%</span>";
       }
-      return "<tr><td>"+esc(k)+"</td><td class='num'>"+cur[k].count+"</td><td class='num'>฿"+cur[k].sum.toLocaleString("th-TH",{minimumFractionDigits:2})+"</td><td class='num'>"+pct+"</td><td class='num'>"+delta+"</td></tr>";
+      var flagged = cur[k].items.filter(function(x){ return STATS_FLAG[String(x.p.id)] || (x.p._cls||{}).duplicateOf; }).length;
+      return "<tr style='cursor:pointer' onclick='statsToggle("+ki+")'><td>▸ "+esc(k)+(flagged?" <span style='color:#C62828'>⚠️"+flagged+"</span>":"")+"</td><td class='num'>"+cur[k].count+"</td><td class='num'>฿"+cur[k].sum.toLocaleString("th-TH",{minimumFractionDigits:2})+"</td><td class='num'>"+pct+"</td><td class='num'>"+delta+"</td></tr>"+
+        "<tr id='statsDet"+ki+"' class='hidden'><td colspan='5'>"+statsDetail(k)+"</td></tr>";
     }).join("");
     document.getElementById("statsTableWrap").innerHTML = keys.length ?
       "<table class='stats-table'><tr><th>Category</th><th>Count</th><th>Total</th><th>%</th><th>vs prev</th></tr>"+rowsHtml+
