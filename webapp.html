@@ -763,7 +763,7 @@ function renderSlips() {
       if (bl.length) billBtn = '<button class="btn btn-green btn-sm" onclick="openBills('+p.id+')">📄 Bills ('+bl.length+')'+(p.evidence_note?' +📝':'')+'</button>';
       else if (p.evidence_note) billBtn = '<button class="btn btn-sm" style="background:#ECEFF1;color:#37474F" onclick="openBills('+p.id+')">📝 Note</button>';
       else if (p.no_bill_expected) billBtn = '<button class="btn btn-gray btn-sm" onclick="unmarkNoBill('+p.id+')">➖ No bill expected</button>';
-      else billBtn = '<button class="btn btn-orange btn-sm" onclick="openBills('+p.id+')">＋ Add bill</button>';
+      else billBtn = '<button class="btn btn-orange btn-sm" onclick="openBills('+p.id+')">＋ Add bill</button> <button class="btn btn-gray btn-sm" title="No bill will come for this payment" onclick="slipNoBill('+p.id+')">🚫 No bill expected</button>';
       var c = p._cls || {};
       if (c.kind === "internal") billBtn = '';
       else if (c.needsBill === false && !bl.length && !p.evidence_note) billBtn = '<button class="btn btn-gray btn-sm" onclick="openBills('+p.id+')">＋ Bill (optional)</button>';
@@ -1126,6 +1126,12 @@ function markNoBill(id) {
   if (!confirm("Mark this slip as 'no bill expected'?\n\nIt disappears from the Match page. You can undo on the Slips tab (gray ➖ tag).")) return;
   api("POST","/api/slips/"+id+"/no-bill",{expected:true}).then(function(d) {
     if (d.ok) { toast("🚫 Marked — removed from Match"); if (selectedSlip===id) selectedSlip=null; loadMatch(); loadSlips(); }
+    else toast("❌ "+(d.error||"error"));
+  });
+}
+function slipNoBill(id) {
+  api("POST","/api/slips/"+id+"/no-bill",{expected:true}).then(function(d) {
+    if (d.ok) { toast("🚫 Marked: no bill expected (undo with ➖)"); loadSlips(); }
     else toast("❌ "+(d.error||"error"));
   });
 }
