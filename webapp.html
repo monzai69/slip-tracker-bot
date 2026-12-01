@@ -612,7 +612,7 @@ function batchAsSlip() {
   runBatchAsSlip(ids);
 }
 function runBatchAsSlip(ids) {
-  var total = ids.length, ok = 0, fail = 0;
+  var total = ids.length, ok = 0, fail = 0, why = {};
   var bp = document.getElementById("batchProg");
   document.getElementById("bpTitle").textContent = "🔍 Reading slip" + (total>1?"s":"") + "...";
   document.getElementById("bpFill").style.width = "0%";
@@ -623,6 +623,8 @@ function runBatchAsSlip(ids) {
   function next() {
     if (i >= total) {
       bp.classList.remove("open");
+      var reasons = Object.keys(why);
+      if (fail && reasons.length) alert("⚠️ "+fail+" picture(s) could not be read (still in inbox):\n\n"+reasons.join("\n"));
       toast("✅ "+ok+" slip(s) created" + (fail?(" · ⚠️ "+fail+" failed (still in inbox)"):""));
       selectedInbox = {};
       loadInbox(); loadSlips(); loadMatch();
@@ -630,7 +632,7 @@ function runBatchAsSlip(ids) {
     }
     var id = ids[i];
     api("POST","/api/inbox/"+id+"/as-slip").then(function(d) {
-      if (d && d.record) ok++; else fail++;
+      if (d && d.record) ok++; else { fail++; if (d && d.error) why[d.error] = 1; }
     }).catch(function(){ fail++; }).then(function() {
       i++;
       document.getElementById("bpFill").style.width = Math.round(i/total*100) + "%";
