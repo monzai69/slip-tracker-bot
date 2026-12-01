@@ -237,14 +237,38 @@ function safeJson(raw) {
   return null;
 }
 
+// ── Claude: shared call for slips / bills / names / categories ─────────────
+// One place for the model name: change SLIP_MODEL on Railway when a model is retired.
+var SLIP_MODEL = process.env.SLIP_MODEL || "claude-sonnet-5-5";
+var lastAiError = null;
+function aiPost(body) {
+  body = Object.assign({}, body, { model: SLIP_MODEL, output_config: { effort: "low" } });
+  var headers = { "x-api-key": ANTHROPIC_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" };
+  if (/^claude-(sonnet-5-5|opus-5|fable-5)/.test(SLIP_MODEL)) { body.fallbacks = "default"; headers["anthropic-beta"] = "server-side-fallback-2026-07-01"; }
+  return axios.post("https://api.anthropic.com/v1/messages", body, { headers: headers });
+}
+// The reply can start with a thinking block — read only the text blocks
+function aiText(resp) {
+  var c = (resp && resp.data && resp.data.content) || [];
+  return c.filter(function(b) { return b.type === "text"; }).map(function(b) { return b.text; }).join("").trim();
+}
+// Plain reason for the owner (model retired, no credit, bad key…)
+function aiErrorText(e) {
+  var d = e && e.response && e.response.data && e.response.data.error;
+  var msg = (d && d.message) || (e && e.message) || "unknown error";
+  var st = e && e.response && e.response.status;
+  if (/credit balance/i.test(msg)) return "AI credit ran out — top up at console.anthropic.com → Billing";
+  if (st === 401 || (d && d.type === "authentication_error")) return "AI key is wrong or expired (ANTHROPIC_API_KEY on Railway)";
+  if (st === 404 || (d && d.type === "not_found_error")) return "AI model " + SLIP_MODEL + " is not available (retired?) — set SLIP_MODEL on Railway";
+  if (st === 429 || st === 529 || (st && st >= 500)) return "AI service busy — try again in a minute";
+  return "AI error: " + msg;
+}
+
 // ── Claude: detect image type ──────────────────────────────────────────────
 async function detectImageType(imageBase64) {
   try {
-    const resp = await axios.post(
-      "https://api.anthropic.com/v1/messages",
-      {
-        model: "claude-sonnet-4-5",
-        max_tokens: 50,
+    const resp = await aiPost({
+        max_tokens: 1000,
         messages: [{
           role: "user",
           content: [
@@ -252,16 +276,15 @@ async function detectImageType(imageBase64) {
             { type: "text", text: "Look at this image carefully and decide if it is a bank transfer confirmation slip or a bill/invoice.\n\nIt is a SLIP if it shows ANY of these:\n- 'Transfer Completed' or 'Transfer Successful'\n- 'โอนเงินสำเร็จ' or 'รายการสำเร็จ'\n- 'Transaction No' or 'Reference No' or 'เลขที่รายการ'\n- Sender account AND receiver account with bank names\n- FROM and TO with account numbers\n- Banks: SCB, KBank, KBIZ, GSB, Krungthai, Bangkok Bank, Krungsri, TMB, TTB, PromptPay\n\nIt is a BILL if it shows ANY of these:\n- QR code for payment (even if it shows an amount or bank account number)\n- Invoice or receipt with list of products/services\n- 'Please pay' or 'Amount due' or 'ยอดที่ต้องชำระ'\n- Bill with company name and itemized costs\n- Bank account number for receiving payment (but NO transfer confirmation)\n\nKEY RULE: A QR code or bank account number shown on a bill is NOT a slip. A slip must show transfer confirmation that money has already been sent.\n\nKEY RULE 2: If the image shows NO sender (no From bank/account) and no transfer-success wording, it is a BILL — even when it shows a recipient name and an amount.\n\nReturn ONLY one word: SLIP, BILL, or UNKNOWN" }
           ]
         }]
-      },
-      { headers: { "x-api-key": ANTHROPIC_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" } }
-    );
-    const result = resp.data.content[0].text.trim().toUpperCase();
+      });
+    const result = aiText(resp).toUpperCase();
     console.log("Image type:", result);
     if (result.indexOf("SLIP") !== -1) return "SLIP";
     if (result.indexOf("BILL") !== -1) return "BILL";
     return "UNKNOWN";
   } catch (e) {
     console.error("Detect error:", e.message, e.response ? JSON.stringify(e.response.data) : "");
+    lastAiError = aiErrorText(e);
     return "UNKNOWN";
   }
 }
@@ -269,11 +292,8 @@ async function detectImageType(imageBase64) {
 // ── Claude: read slip details ──────────────────────────────────────────────
 async function readSlip(imageBase64, caption) {
   try {
-    const resp = await axios.post(
-      "https://api.anthropic.com/v1/messages",
-      {
-        model: "claude-sonnet-4-5",
-        max_tokens: 800,
+    const resp = await aiPost({
+        max_tokens: 4000,
         messages: [{
           role: "user",
           content: [
@@ -281,14 +301,15 @@ async function readSlip(imageBase64, caption) {
             { type: "text", text: "You are an expert Thai bank payment slip reader. Extract ALL details carefully.\n\nToday is " + format(new Date(), "yyyy-MM-dd") + " — slips are almost always from the last few weeks.\n\nDate formats:\n- DD/MM/YYYY or DD/MM/YY\n- DD MMM YYYY (e.g. 08 พ.ค. 2568)\n- Buddhist year (พ.ศ.) subtract 543 to get AD. 2568=2025, 2569=2026\n- 2-digit years: with an ENGLISH month (e.g. \"28 Oct 26\") the year is AD 20YY → 2026. With a THAI month (e.g. \"28 ต.ค. 69\") it is พ.ศ. 25YY → 2569 → 2026.\n- Time: HH:MM or HH:MM:SS\n\nAccounts: the slip shows FROM (sender = us) and TO (recipient). account_from / account_to = the last 4 DIGITS shown for that account (e.g. xxx-x-x8464-x → 8464). Read each digit carefully (6 vs 8, 3 vs 8, 1 vs 7). Use the digits only (XXX-XXX009-4 → 0094).\n\nNames: copy names EXACTLY as printed, letter by letter, including Thai tone marks and ์ (e.g. เช้นจ์ซี is not เซนซี). NEVER output a name that does not appear on this document — use null if unreadable.\n\nSCB \"ใบแจ้งการชำระเงิน / Payment Advice\" (bulk / payroll transfer): the recipient is \"ชื่อบัญชี / Account Name\" with \"เลขที่บัญชี/พร้อมเพย์\" in the upper block (NOT the bank name, NOT the sender); the sender is the \"Sender Details / รายละเอียดผู้จ่ายเงิน\" box; date = Transaction Date; amount = Grand Total Amount; purpose = \"Customer Transaction Reference / ข้อมูลอ้างอิงรายการ\"; reference_number = Customer Batch Reference.\nBill Payment slips: the TO side has no bank — bank_to = null, put the Biller ID in biller_id.\n\nBanks: SCB, Krungthai (KTB), Bangkok Bank (BBL), Kasikorn (KBank), Krungsri (BAY), TMB, GSB, PromptPay.\nUser note: \"" + (caption || "") + "\"\nOwner's past category choices (match this style): " + JSON.stringify(categoryExamples(15, false)) + "\n\nReturn ONLY valid JSON:\n{\n  \"bank_from\": \"bank name or null\",\n  \"account_from\": \"last 4 digits or null\",\n  \"bank_to\": \"bank name or null\",\n  \"account_to\": \"last 4 digits or null\",\n  \"sender_name\": \"FROM / sender account name or null\",\n  \"recipient_name\": \"TO name exactly as printed, or null\",\n  \"biller_id\": \"Biller ID digits or null\",\n  \"amount\": 0.00,\n  \"transaction_date\": \"YYYY-MM-DD or null\",\n  \"transaction_time\": \"HH:MM or null\",\n  \"reference_number\": \"ref or null\",\n  \"purpose\": \"use user note if given, else the slip memo or what is paid to the TO/recipient — never describe it as a payment to the FROM/sender name\",\n  \"category\": \"exactly one string from this list that best fits the payment, or null: " + JSON.stringify(loadCategories()) + "\",\n  \"slip_type\": \"mobile_banking or internet_banking or prompt_pay\"\n}" }
           ]
         }]
-      },
-      { headers: { "x-api-key": ANTHROPIC_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" } }
-    );
-    const raw = resp.data.content[0].text.trim();
+      });
+    const raw = aiText(resp);
     console.log("Claude slip:", raw);
-    return safeJson(raw);
+    var parsed = safeJson(raw);
+    lastAiError = parsed ? null : (resp.data.stop_reason === "refusal" ? "AI declined to read this picture" : "AI could not read this picture as a slip");
+    return parsed;
   } catch (e) {
     console.error("Claude slip error:", e.message, e.response ? JSON.stringify(e.response.data) : "");
+    lastAiError = aiErrorText(e);
     return null;
   }
 }
@@ -296,11 +317,8 @@ async function readSlip(imageBase64, caption) {
 // ── Claude: read bill amount only ──────────────────────────────────────────
 async function readBillAmount(imageBase64) {
   try {
-    const resp = await axios.post(
-      "https://api.anthropic.com/v1/messages",
-      {
-        model: "claude-sonnet-4-5",
-        max_tokens: 100,
+    const resp = await aiPost({
+        max_tokens: 1000,
         messages: [{
           role: "user",
           content: [
@@ -308,10 +326,8 @@ async function readBillAmount(imageBase64) {
             { type: "text", text: "Look at this bill or invoice image. Find the TOTAL amount to pay.\nReturn ONLY a JSON object, nothing else:\n{\"amount\": 0.00}\nAmount must be a number. No commas. If you cannot find an amount return {\"amount\": null}" }
           ]
         }]
-      },
-      { headers: { "x-api-key": ANTHROPIC_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" } }
-    );
-    const raw = resp.data.content[0].text.trim();
+      });
+    const raw = aiText(resp);
     const parsed = safeJson(raw);
     if (!parsed) { console.error("Bill amount: no JSON in reply:", raw.slice(0,80)); return null; }
     return (parsed.amount === 0 || parsed.amount) ? parsed.amount : null;
@@ -630,16 +646,12 @@ async function aiOurNames(names, aliases) {
   var found = [];
   for (var off = 0; off < names.length; off += 80) {
     var chunk = names.slice(off, off + 80);
-    var resp = await axios.post(
-      "https://api.anthropic.com/v1/messages",
-      { model: "claude-sonnet-4-5", max_tokens: 2000, messages: [{ role: "user", content:
+    var resp = await aiPost({ max_tokens: 8000, messages: [{ role: "user", content:
         "Our company group's names (Thai/English, any of our legal entities or branches): " + JSON.stringify(aliases) +
         "\nBelow are recipient names read from bank transfer slips. Which ones are OUR OWN company (same entity — Thai/English versions, abbreviations, or names cut off on the slip count)? Employees, people and outside vendors are NOT ours." +
         "\nNames: " + JSON.stringify(chunk) +
-        "\nReturn ONLY a JSON array of the matching names copied exactly as given, or [] if none." }] },
-      { headers: { "x-api-key": ANTHROPIC_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" } }
-    );
-    var arr = safeJson(resp.data.content[0].text);
+        "\nReturn ONLY a JSON array of the matching names copied exactly as given, or [] if none." }] });
+    var arr = safeJson(aiText(resp));
     if (Array.isArray(arr)) arr.forEach(function(n) { if (chunk.indexOf(n) !== -1) found.push(n); });
   }
   return found;
@@ -2302,7 +2314,7 @@ async function handleEvent(event) {
       if (!data) {
         // Could not read — keep the picture anyway in inbox
         var item = createInboxItem(buf, "unknown", null, "line");
-        return client.pushMessage(gid, { type: "text", text: "⚠️ Could not read slip — image saved to inbox.\nOrganize at " + BASE_URL + "/app" });
+        return client.pushMessage(gid, { type: "text", text: "⚠️ Could not read slip — image saved to inbox." + (lastAiError ? "\n(" + lastAiError + ")" : "") + "\nOrganize at " + BASE_URL + "/app" });
       }
       var rec = createSlipRecord(buf, data, "line", event.message.id);
       lastSlip[uid] = { paymentId: rec.id, expiresAt: Date.now() + 5 * 60 * 1000 };
@@ -3042,7 +3054,7 @@ app.post("/api/upload", auth, async function(req, res) {
         return res.json({ result: "slip", record: rec });
       }
       var item = createInboxItem(buf, "unknown", null, "web");
-      return res.json({ result: "inbox", item: item, note: "slip unreadable" });
+      return res.json({ result: "inbox", item: item, note: lastAiError || "slip unreadable" });
     }
     var billAmount = (type === "BILL") ? await readBillAmount(b64) : null;
     var item = createInboxItem(buf, type === "BILL" ? "bill" : "unknown", billAmount, "web");
@@ -3063,7 +3075,7 @@ app.post("/api/inbox/:id/as-slip", auth, async function(req, res) {
   if (!fs.existsSync(fpath)) return res.status(404).json({ error: "file missing" });
   var buf = fs.readFileSync(fpath);
   var data = await readSlip(buf.toString("base64"), "");
-  if (!data) return res.status(422).json({ error: "could not read as slip" });
+  if (!data) return res.status(422).json({ error: lastAiError || "could not read as slip" });
   var rec = createSlipRecord(buf, data, item.source || "web");
   fs.unlinkSync(fpath);
   inbox.splice(idx, 1);
@@ -3205,16 +3217,12 @@ app.post("/api/categorize", auth, async function(req, res) {
       var chunk = targets.slice(off, off + 60).map(function(p) {
         return { id: p.id, purpose: p.purpose || "", recipient: p.recipient_name || "", amount: Number(p.amount) || 0 };
       });
-      var resp = await axios.post(
-        "https://api.anthropic.com/v1/messages",
-        { model: "claude-sonnet-4-5", max_tokens: 3000, messages: [{ role: "user", content:
+      var resp = await aiPost({ max_tokens: 8000, messages: [{ role: "user", content:
           "You are classifying clinic expense transactions into categories.\nCategories (use the exact strings): " + JSON.stringify(cats) +
           "\nThe owner's past choices (match this style): " + JSON.stringify(categoryExamples(20)) +
           "\nTransactions: " + JSON.stringify(chunk) +
-          "\nReturn ONLY a JSON array like [{\"id\":1,\"category\":\"...\"}]. Use null when nothing fits well." }] },
-        { headers: { "x-api-key": ANTHROPIC_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" } }
-      );
-      var mapping = safeJson(resp.data.content[0].text);
+          "\nReturn ONLY a JSON array like [{\"id\":1,\"category\":\"...\"}]. Use null when nothing fits well." }] });
+      var mapping = safeJson(aiText(resp));
       if (!Array.isArray(mapping)) { console.error("Categorize: no JSON array in reply"); continue; }
       var fresh = loadPayments();
       mapping.forEach(function(m) {
