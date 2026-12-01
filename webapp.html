@@ -98,6 +98,9 @@ textarea{width:100%;padding:10px;border:1px solid var(--border);border-radius:10
 .stats-table td.num{text-align:right;font-weight:600;}
 .chip{display:inline-flex;align-items:center;gap:6px;background:#EDE7F6;color:#5E35B1;border-radius:14px;padding:4px 10px;font-size:12px;font-weight:700;margin:3px 4px 3px 0;}
 .chip b{cursor:pointer;color:#B71C1C;}
+.fchip{display:inline-flex;align-items:center;gap:4px;border:1px solid var(--border);background:#fff;border-radius:16px;padding:5px 10px;font-size:12px;font-weight:700;margin:3px 4px 3px 0;cursor:pointer;user-select:none;}
+.fchip.on{background:var(--blue);border-color:var(--blue);color:#fff;}
+.fchip .n{font-weight:400;opacity:.8;}
 .chip-br{background:#E3F2FD;color:var(--blue-d);}
 .chip-br i{cursor:pointer;font-style:normal;}
 .tag-br{background:#E3F2FD;color:var(--blue-d);}
@@ -176,6 +179,15 @@ textarea{width:100%;padding:10px;border:1px solid var(--border);border-radius:10
   <!-- SLIPS -->
   <div class="view hidden" id="view-slips">
     <div class="row"><select id="slipMonth" onchange="loadSlips()" style="flex:1"></select></div>
+    <div class="card mt" style="padding:10px">
+      <input id="sfText" placeholder="🔍 Search recipient / purpose / #" oninput="setSlipFilter('text',this.value)">
+      <div class="row mt">
+        <select id="sfAcct" onchange="setSlipFilter('acct',this.value)" style="flex:1"></select>
+        <select id="sfBranch" onchange="setSlipFilter('branch',this.value)" style="flex:1"></select>
+      </div>
+      <div id="sfChips" class="mt"></div>
+      <div id="sfSummary" class="small mt"></div>
+    </div>
     <div id="slipList" class="mt"></div>
   </div>
 
@@ -695,15 +707,63 @@ function loadSlips() {
   api("GET",url).then(function(list) {
     if (v==="nodate") list = list.filter(function(p){ return !p.transaction_date; });
     slipsCache = list;
-    var el = document.getElementById("slipList");
-    if (!list.length) { el.innerHTML = '<div class="empty">No transactions in this month</div>'; return; }
-    el.innerHTML = list.slice().reverse().map(function(p) {
+    renderSlips();
+  });
+}
+
+// ── Slip filters (kept in this browser) ──
+var SLIP_F = { text: "", acct: "", branch: "", flags: {} };
+try { var sfSaved = JSON.parse(localStorage.getItem("st_slip_filter") || "null"); if (sfSaved) SLIP_F = Object.assign(SLIP_F, sfSaved); } catch (e) {}
+var SLIP_FLAGS = [
+  ["noBill", "⚠️ No bill yet", function(p, c){ return c.kind!=="internal" && c.needsBill!==false && !bills(p).length && !p.evidence_note && !p.no_bill_expected; }],
+  ["noPurpose", "✍️ No purpose", function(p){ return !String(p.purpose||"").trim(); }],
+  ["noCat", "🏷 No category", function(p, c){ return c.kind!=="internal" && !(c.category||p.category); }],
+  ["internal", "🔁 Internal", function(p, c){ return c.kind==="internal"; }],
+  ["noImage", "📸 No slip picture", function(p){ return !p.imageFile; }]
+];
+function slipAcct(p){ var c = p._cls||{}; return c.fromAcct || ((p.bank_from||"?")+" ****"+String(p.account_from||"????").replace(/\D/g,"").slice(-4)); }
+function setSlipFilter(k, v) {
+  if (k === "flag") { if (SLIP_F.flags[v]) delete SLIP_F.flags[v]; else SLIP_F.flags[v] = true; }
+  else if (k === "clear") SLIP_F = { text: "", acct: "", branch: "", flags: {} };
+  else SLIP_F[k] = v;
+  try { localStorage.setItem("st_slip_filter", JSON.stringify(SLIP_F)); } catch (e) {}
+  renderSlips();
+}
+function renderSlips() {
+  var list = slipsCache;
+  // account / branch lists from this month's slips
+  var accts = {}, brs = {};
+  list.forEach(function(p){ accts[slipAcct(p)] = true; ((p._cls||{}).alloc||[]).forEach(function(a){ brs[a.branch] = true; }); });
+  var sel = function(id, all, vals, cur){ var el = document.getElementById(id); el.innerHTML = '<option value="">'+all+'</option>'+Object.keys(vals).sort().map(function(v){ return '<option'+(v===cur?' selected':'')+'>'+esc(v)+'</option>'; }).join(""); if (cur && !vals[cur]) el.value = ""; };
+  sel("sfAcct", "🏦 All accounts", accts, SLIP_F.acct);
+  sel("sfBranch", "🏢 All branches", brs, SLIP_F.branch);
+  if (document.getElementById("sfText").value !== SLIP_F.text) document.getElementById("sfText").value = SLIP_F.text;
+  var q = SLIP_F.text.trim().toLowerCase();
+  var base = list.filter(function(p){
+    if (SLIP_F.acct && slipAcct(p) !== SLIP_F.acct) return false;
+    if (SLIP_F.branch && !((p._cls||{}).alloc||[]).some(function(a){ return a.branch === SLIP_F.branch; })) return false;
+    if (q && [p.recipient_name, p.purpose, p.display_id, p.id, p.category].join(" ").toLowerCase().indexOf(q) === -1) return false;
+    return true;
+  });
+  // status chips: counts within the account / branch / search filter; several on = all must match
+  document.getElementById("sfChips").innerHTML = SLIP_FLAGS.map(function(f){
+    var n = base.filter(function(p){ return f[2](p, p._cls||{}); }).length;
+    return '<span class="fchip'+(SLIP_F.flags[f[0]]?' on':'')+'" onclick="setSlipFilter(\'flag\',\''+f[0]+'\')">'+f[1]+' <span class="n">'+n+'</span></span>';
+  }).join("");
+  var shown = base.filter(function(p){ return SLIP_FLAGS.every(function(f){ return !SLIP_F.flags[f[0]] || f[2](p, p._cls||{}); }); });
+  var any = SLIP_F.text || SLIP_F.acct || SLIP_F.branch || Object.keys(SLIP_F.flags).length;
+  var sum = shown.reduce(function(s, p){ return s + (Number(p.amount)||0); }, 0);
+  document.getElementById("sfSummary").innerHTML = "Showing "+shown.length+" of "+list.length+" · total "+fmtB(sum)+(any?' · <a href="#" onclick="setSlipFilter(\'clear\');return false">clear filters</a>':'');
+  var el = document.getElementById("slipList");
+  if (!list.length) { el.innerHTML = '<div class="empty">No transactions in this month</div>'; return; }
+  if (!shown.length) { el.innerHTML = '<div class="empty">Nothing matches these filters ✅</div>'; return; }
+  el.innerHTML = shown.slice().reverse().map(function(p) {
       var bl = bills(p);
       var billBtn;
       if (bl.length) billBtn = '<button class="btn btn-green btn-sm" onclick="openBills('+p.id+')">📄 Bills ('+bl.length+')'+(p.evidence_note?' +📝':'')+'</button>';
       else if (p.evidence_note) billBtn = '<button class="btn btn-sm" style="background:#ECEFF1;color:#37474F" onclick="openBills('+p.id+')">📝 Note</button>';
       else if (p.no_bill_expected) billBtn = '<button class="btn btn-gray btn-sm" onclick="unmarkNoBill('+p.id+')">➖ No bill expected</button>';
-      else billBtn = '<button class="btn btn-orange btn-sm" onclick="openBills('+p.id+')">＋ Add bill</button>';
+      else billBtn = '<button class="btn btn-orange btn-sm" onclick="openBills('+p.id+')">＋ Add bill</button> <button class="btn btn-gray btn-sm" title="No bill will come for this payment" onclick="slipNoBill('+p.id+')">🚫 No bill expected</button>';
       var c = p._cls || {};
       if (c.kind === "internal") billBtn = '';
       else if (c.needsBill === false && !bl.length && !p.evidence_note) billBtn = '<button class="btn btn-gray btn-sm" onclick="openBills('+p.id+')">＋ Bill (optional)</button>';
@@ -723,7 +783,6 @@ function loadSlips() {
           '<button class="btn btn-red btn-sm" onclick="delSlip('+p.id+')">🗑</button>'+
         '</div></div>';
     }).join("");
-  });
 }
 function fmtB(n){ return "฿"+Number(n||0).toLocaleString("th-TH"); }
 function clsChips(p) {
@@ -1067,6 +1126,12 @@ function markNoBill(id) {
   if (!confirm("Mark this slip as 'no bill expected'?\n\nIt disappears from the Match page. You can undo on the Slips tab (gray ➖ tag).")) return;
   api("POST","/api/slips/"+id+"/no-bill",{expected:true}).then(function(d) {
     if (d.ok) { toast("🚫 Marked — removed from Match"); if (selectedSlip===id) selectedSlip=null; loadMatch(); loadSlips(); }
+    else toast("❌ "+(d.error||"error"));
+  });
+}
+function slipNoBill(id) {
+  api("POST","/api/slips/"+id+"/no-bill",{expected:true}).then(function(d) {
+    if (d.ok) { toast("🚫 Marked: no bill expected (undo with ➖)"); loadSlips(); }
     else toast("❌ "+(d.error||"error"));
   });
 }
