@@ -3303,18 +3303,23 @@ app.post("/api/slips/:id/to-inbox", auth, function(req, res) {
   var idx = list.findIndex(function(p) { return String(p.id) === String(req.params.id); });
   if (idx === -1) return res.status(404).json({ error: "not found" });
   var p = list[idx];
+  // as:"bill" = the picture was a bill read as a slip by mistake → it goes to the inbox as a bill with the amount already read
+  var asBill = req.body && req.body.as === "bill";
+  var amt = asBill && p.amount != null && p.amount !== "" && !isNaN(Number(p.amount)) ? Number(p.amount) : null;
+  var item = null;
   getBillFiles(p).forEach(function(f) { moveToInboxAsItem(f, "bill", null, "back"); });
   if (p.imageFile) {
     var oldPath = path.join(SLIPS_DIR, p.imageFile);
     var newName = "img_" + Date.now() + "_" + Math.floor(Math.random()*1000) + ".jpg";
     try {
       if (fs.existsSync(oldPath)) fs.renameSync(oldPath, path.join(BILLS_DIR, newName));
-      moveToInboxAsItem(newName, "unknown", null, "back");
+      item = moveToInboxAsItem(newName, asBill ? "bill" : "unknown", amt, "back");
     } catch (e) { console.error("to-inbox move error:", e.message); }
   }
   list.splice(idx, 1);
   savePayments(list);
-  res.json({ ok: true });
+  if (asBill && item && amt === null) readInboxAmountsInBackground([item.id]);
+  res.json({ ok: true, item: item });
 });
 
 // Batch inbox actions: mark as bill (instant, amounts read in background) or delete
