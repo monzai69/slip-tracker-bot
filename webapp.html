@@ -789,6 +789,7 @@ function renderSlips() {
           (p.imageFile?'<button class="btn btn-gray btn-sm" onclick="viewImg(\'/slips/'+esc(p.imageFile)+'\')">🧾 Slip</button>':'')+
           '<button class="btn btn-blue btn-sm" onclick="openEdit('+p.id+')">✏️ Edit</button>'+
           '<button class="btn btn-gray btn-sm" onclick="backToInbox('+p.id+')">↩️ Back to inbox</button>'+
+          '<button class="btn btn-gray btn-sm" title="This is a bill, not a slip" onclick="slipIsBill('+p.id+')">📄 It\'s a bill</button>'+
           '<button class="btn btn-red btn-sm" onclick="delSlip('+p.id+')">🗑</button>'+
         '</div></div>';
     }).join("");
@@ -910,6 +911,14 @@ function backToInbox(id) {
   if (!confirm("Send this slip back to the inbox?\n\n⚠️ The transaction record and any edits you made are deleted. The image (and its bills) return to the inbox as unsorted items.")) return;
   api("POST","/api/slips/"+id+"/to-inbox").then(function(d){
     if (d.ok) { toast("↩️ Sent back to inbox"); loadSlips(); loadInbox(); loadMatch(); }
+    else toast("❌ "+(d.error||"error"));
+  });
+}
+
+function slipIsBill(id) {
+  if (!confirm("This picture is a BILL, not a slip?\n\n⚠️ The slip record and any edits you made are deleted. The picture moves to the bills column (inbox) with the amount already read, ready to match.")) return;
+  api("POST","/api/slips/"+id+"/to-inbox",{as:"bill"}).then(function(d){
+    if (d.ok) { toast("📄 Moved to bills"+(d.item&&d.item.billAmount!=null?" · "+fmtB(d.item.billAmount):"")); if (selectedSlip===id) selectedSlip=null; loadSlips(); loadInbox(); loadMatch(); }
     else toast("❌ "+(d.error||"error"));
   });
 }
@@ -1112,6 +1121,7 @@ function loadMatch() {
     document.getElementById("matchSlips").innerHTML = noBill.length ? noBill.map(function(p) {
       var zoom = p.imageFile ? '<button class="btn btn-gray btn-sm" style="padding:3px 8px;flex:none" onclick="event.stopPropagation();viewImg(\'/slips/'+esc(p.imageFile)+'\')">🔍</button>' : '';
       zoom += '<button class="btn btn-gray btn-sm" style="padding:3px 8px;flex:none" title="No bill expected" onclick="event.stopPropagation();markNoBill('+p.id+')">🚫</button>';
+      zoom += '<button class="btn btn-gray btn-sm" style="padding:3px 8px;flex:none" title="This is a bill, not a slip" onclick="event.stopPropagation();slipIsBill('+p.id+')">📄</button>';
       return '<div class="mini'+(selectedSlip===p.id?' selected':'')+'" onclick="pickSlip('+p.id+')">'+
         '<div style="display:flex;justify-content:space-between;align-items:center;gap:4px"><span><b>#'+esc(p.display_id||p.id)+'</b> <span class="amt">฿'+Number(p.amount||0).toLocaleString("th-TH")+'</span></span><span style="display:flex;gap:4px;flex:none">'+zoom+'</span></div>'+
         '<span class="small">'+(p.transaction_date||"no date")+' · '+esc(p.recipient_name||p.bank_to||"?")+'</span></div>';
