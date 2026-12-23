@@ -51,7 +51,49 @@ function loadPayments() {
   } catch (e) { return []; }
 }
 function savePayments(list) {
+  var before = null;
+  try { before = fs.existsSync(DATA_FILE) ? JSON.parse(fs.readFileSync(DATA_FILE, "utf8")) : []; } catch (e) {}
   fs.writeFileSync(DATA_FILE, JSON.stringify(list, null, 2));
+  try { if (before) logClosedMonthChanges(before, list); } catch (e) { console.error("change log:", e.message); }
+}
+// ── Change log: edits to months whose report was already sent (closed months) ──
+const CHANGES_FILE = path.join(DATA_DIR, "changes.json");
+var CHANGE_FIELDS = ["amount", "transaction_date", "category", "cost_type", "cost_month", "prepaid", "prepaid_from", "prepaid_months", "internal", "split", "bank_from", "account_from", "recipient_name"];
+function closedMonths() {
+  var s = loadSchedule(), out = {};
+  Object.keys(s.months || {}).forEach(function(k) { if (s.months[k].sentAt) out[k] = true; });
+  return out;
+}
+function slipMonths(p) {
+  var m = {};
+  if (p.transaction_date) m[p.transaction_date.slice(0, 7)] = true;
+  costShares(p).forEach(function(x) { if (x.ym) m[x.ym] = true; });
+  return Object.keys(m);
+}
+function logClosedMonthChanges(before, after) {
+  var closed = closedMonths();
+  if (!Object.keys(closed).length) return;
+  var hit = function(ms) { return ms.filter(function(k) { return closed[k]; }); };
+  var old = {}, now = {}, entries = [], at = new Date().toISOString();
+  before.forEach(function(p) { old[p.id] = p; });
+  after.forEach(function(p) { now[p.id] = p; });
+  after.forEach(function(p) {
+    var o = old[p.id];
+    if (!o) { var ma = hit(slipMonths(p)); if (ma.length) entries.push({ at: at, id: p.id, display_id: showId(p), months: ma, action: "added", amount: Number(p.amount) || 0 }); return; }
+    var ch = CHANGE_FIELDS.filter(function(f) { return JSON.stringify(o[f] === undefined ? null : o[f]) !== JSON.stringify(p[f] === undefined ? null : p[f]); })
+      .map(function(f) { return { field: f, from: o[f] === undefined ? null : o[f], to: p[f] === undefined ? null : p[f] }; });
+    if (!ch.length) return;
+    var mc = hit(slipMonths(o).concat(slipMonths(p)));
+    if (mc.length) entries.push({ at: at, id: p.id, display_id: showId(p), months: mc.filter(function(k, i) { return mc.indexOf(k) === i; }), action: "changed", changes: ch });
+  });
+  before.forEach(function(p) {
+    if (now[p.id]) return;
+    var md = hit(slipMonths(p));
+    if (md.length) entries.push({ at: at, id: p.id, display_id: showId(p), months: md, action: "deleted", amount: Number(p.amount) || 0, recipient: p.recipient_name || "" });
+  });
+  if (!entries.length) return;
+  var log = loadJsonFile(CHANGES_FILE, null) || [];
+  fs.writeFileSync(CHANGES_FILE, JSON.stringify(log.concat(entries).slice(-2000), null, 2));
 }
 var DEFAULT_CATS = ["ยา/Medicine","เงินเดือน/Salary","โบนัส/Bonus","อาหารพนักงาน/Staff meal","พยาบาล/Nursing fee","หมอ/Doctor fee","ค่าเช่า/Rent","โฆษณา/Advertising","ขนส่ง/Logistics","อุปกรณ์/Equipment","ค่าน้ำค่าไฟ/Utilities","ภาษี-ประกันสังคม/Tax & SSO","อื่นๆ/Other"];
 function loadCategories() {
@@ -106,13 +148,21 @@ function sameSlip(a, b) {
   if (normalizeBank(a.bank_from) !== normalizeBank(b.bank_from)) return false;
   if (String(a.account_from || "").replace(/\D/g, "").slice(-4) !== String(b.account_from || "").replace(/\D/g, "").slice(-4)) return false;
   var ra = refKey(a.reference_number), rb = refKey(b.reference_number);
-  if (ra && rb) return ra === rb;
+  if (ra && rb && ra === rb) return true;
+  // different transaction numbers usually mean two payments, but the AI can misread them — same recipient too = ask the owner
   return vendorKey(a.recipient_name) === vendorKey(b.recipient_name);
+}
+// Same bank transaction number + same amount = the same transfer uploaded twice, even if the date or account was misread.
+// Bill payments are left out: their customer reference is the same every month.
+function sameRef(a, b) {
+  if (a.id === b.id || a.biller_id || b.biller_id || !a.bank_to || !b.bank_to) return false;
+  var ra = refKey(a.reference_number), rb = refKey(b.reference_number);
+  return !!ra && ra === rb && Math.abs((Number(a.amount) || 0) - (Number(b.amount) || 0)) < 0.01;
 }
 // the newer slip of each pair is the suspect; dup_ok = you said "not a duplicate"
 function duplicateOf(p, list) {
   if (p.dup_ok) return null;
-  return list.find(function(q) { return Number(q.id) < Number(p.id) && sameSlip(p, q); }) || null;
+  return list.find(function(q) { return Number(q.id) < Number(p.id) && (sameSlip(p, q) || sameRef(p, q)); }) || null;
 }
 // Recipient paid before at an account one digit away (9408 vs 9498) → probably a misread
 function similarToAccount(p, list) {
@@ -1011,7 +1061,8 @@ function reconMonth(y, m) {
   var mt = matchLines(lines, slips, reg);
   var byId = {};
   all.forEach(function(p) { byId[p.id] = p; });
-  var out = { ym: ym, accounts: [], noSlip: [], notInStatement: [], ownTransfer: [], missingStatements: [], counts: { matched: 0, internal: 0, noSlip: 0, resolved: 0 } };
+  var out = { ym: ym, accounts: [], noSlip: [], notInStatement: [], ownTransfer: [], missingStatements: [], slipLineDate: {}, counts: { matched: 0, internal: 0, noSlip: 0, resolved: 0 } };
+  lines.forEach(function(l) { var sid = mt.byLine[l.id]; if (sid) out.slipLineDate[sid] = l.date; });
   var monthLines = lines.filter(function(l) { return l.date.slice(0, 7) === ym; });
   monthLines.forEach(function(l) {
     var sid = mt.byLine[l.id];
@@ -1055,6 +1106,8 @@ function reconMonth(y, m) {
       // bank truth: money to our own accounts is a transfer, whatever the matched slip says
       internalOut: sum(function(l) { return l.status === "internal" || (l.status === "matched" && (counterpartyAccount(reg, l) || (byId[mt.byLine[l.id]] && classify(byId[mt.byLine[l.id]], reg).kind !== "expense"))) ? l.out : 0; }),
       ignoredOut: sum(function(l) { return l.status === "ignored" ? l.out : 0; }),
+      // paid on the last / first days: the bank line is in this month, the matched slip is dated in the next or previous one
+      crossOut: sum(function(l) { var sp = l.status === "matched" && byId[mt.byLine[l.id]]; return sp && (sp.transaction_date || "").slice(0, 7) !== ym && !counterpartyAccount(reg, l) && classify(sp, reg).kind === "expense" ? l.out : 0; }),
       noSlip: ls.filter(function(l) { return l.status === "noSlip"; }).length };
     out.accounts.push(info);
     if (cov !== "full" && withFiles[a.full] <= ym + "-31") out.missingStatements.push(info.label + (cov === "partial" ? " (part of the month only)" : ""));
@@ -1363,6 +1416,12 @@ function importSalesWb(wb, info) {
     B.walletTopup += col(v, "เติม Wallet (฿)"); B.deferredAdded += col(v, "ตั้งหนี้สินเพิ่ม (฿)"); B.deferredUsed += col(v, "รับรู้จากหนี้สินเดิม (฿)");
     var day = B.byDay[d] || (B.byDay[d] = { cash: 0, transfer: 0, card: 0 });
     day.cash += ch.cash; day.transfer += ch.transfer; day.card += ch.card;
+    // every total per day too, so a later file that covers only part of the month can be merged day by day
+    var full = B.daily || (B.daily = {}), fd = full[d] || (full[d] = {});
+    var add = { bills: 1, gross: g, discBill: db, discCard: dc, discPoints: col(v, "ส่วนลดใช้แต้ม (฿)"), netSales: col(v, "ยอดสุทธิ (฿)"), sales: g - db - dc, recognized: col(v, "รับรู้รายได้ (฿)"),
+      cash: ch.cash, transfer: ch.transfer, card: ch.card, wallet: col(v, "Wallet (฿)"), online: col(v, "ซื้อออนไลน์ (฿)"), voucher: col(v, "Voucher (฿)"),
+      walletTopup: col(v, "เติม Wallet (฿)"), deferredAdded: col(v, "ตั้งหนี้สินเพิ่ม (฿)"), deferredUsed: col(v, "รับรู้จากหนี้สินเดิม (฿)") };
+    Object.keys(add).forEach(function(k) { fd[k] = (fd[k] || 0) + add[k]; });
     rows++;
   }
   if (!rows) return { ok: false, error: "sales report: no bills found" };
@@ -1372,13 +1431,46 @@ function importSalesWb(wb, info) {
   Object.keys(months).forEach(function(ym) {
     var last = ym + "-" + String(new Date(+ym.slice(0, 4), +ym.slice(5), 0).getDate()).padStart(2, "0");
     var days = [].concat.apply([], Object.values(months[ym]).map(function(b) { return Object.keys(b.byDay); })).sort();
+    var covers = pm ? { from: pm[1] > ym + "-01" ? pm[1] : ym + "-01", to: pm[2] < last ? pm[2] : last } : { from: days[0], to: days[days.length - 1] };
     var full = pm ? (pm[1] <= ym + "-01" && pm[2] >= last) : (days[0] <= ym + "-03" && days[days.length - 1] >= ym + "-" + String(+last.slice(8) - 2).padStart(2, "0"));
-    Object.values(months[ym]).forEach(function(b) { Object.keys(b).forEach(function(k) { if (typeof b[k] === "number" && k !== "bills") b[k] = round2(b[k]); }); });
-    fs.writeFileSync(path.join(SALES_DIR, ym + ".json"), JSON.stringify({ ym: ym, file: info.name || "", importedAt: new Date().toISOString(), fullMonth: !!full, branches: months[ym] }, null, 2));
-    saved.push(ym + (full ? "" : " (part)"));
+    var res = mergeSalesMonth(loadSales(ym), months[ym], covers, full, ym, last);
+    if (res.skip) { saved.push(ym + " (kept the earlier full-month file — this one covers only " + covers.from.slice(8) + "–" + covers.to.slice(8) + ")"); return; }
+    Object.values(res.branches).forEach(function(b) { Object.keys(b).forEach(function(k) { if (typeof b[k] === "number" && k !== "bills") b[k] = round2(b[k]); }); });
+    fs.writeFileSync(path.join(SALES_DIR, ym + ".json"), JSON.stringify({ ym: ym, file: info.name || "", files: res.files.concat([info.name || ""]), importedAt: new Date().toISOString(), fullMonth: res.full, branches: res.branches }, null, 2));
+    saved.push(ym + (res.full ? "" : " (part)") + (res.merged ? " (merged with the earlier file)" : ""));
   });
   return { ok: true, kind: "sales_xlsx", months: saved, bills: rows,
     summary: Object.keys(months).map(function(ym) { return ym + ": " + Object.keys(months[ym]).map(function(b) { return b + " " + baht(months[ym][b].recognized); }).join(", "); }).join(" · ") };
+}
+// A new export covers [covers.from, covers.to] of the month. Days outside that range keep the earlier file's numbers.
+// Files saved before the per-day totals existed cannot be merged: then a partial file never replaces a fuller one.
+var SALES_SUM_KEYS = ["bills", "gross", "discBill", "discCard", "discPoints", "netSales", "sales", "recognized", "cash", "transfer", "card", "wallet", "online", "voucher", "walletTopup", "deferredAdded", "deferredUsed"];
+function mergeSalesMonth(old, fresh, covers, freshFull, ym, last) {
+  var none = { branches: fresh, full: !!freshFull, files: [], merged: false };
+  if (!old || freshFull) return none;
+  var oldBranches = old.branches || {};
+  var canMerge = Object.keys(oldBranches).every(function(b) { return oldBranches[b].daily; });
+  var outside = function(d) { return d < covers.from || d > covers.to; };
+  var oldHasOutside = Object.keys(oldBranches).some(function(b) { return Object.keys(oldBranches[b].byDay || {}).some(outside); });
+  if (!oldHasOutside) return none; // the new file covers everything the old one had
+  if (!canMerge) {
+    var count = function(br) { var d = {}; Object.values(br).forEach(function(b) { Object.keys(b.byDay || {}).forEach(function(k) { d[k] = true; }); }); return Object.keys(d).length; };
+    return (old.fullMonth || count(oldBranches) > count(fresh)) ? { skip: true } : none;
+  }
+  var out = {};
+  Object.keys(oldBranches).concat(Object.keys(fresh)).forEach(function(b) {
+    if (out[b]) return;
+    var daily = {}, byDay = {};
+    var o = oldBranches[b] || { daily: {}, byDay: {} }, n = fresh[b] || { daily: {}, byDay: {} };
+    Object.keys(o.daily || {}).forEach(function(d) { if (outside(d)) { daily[d] = o.daily[d]; byDay[d] = o.byDay[d]; } });
+    Object.keys(n.daily || {}).forEach(function(d) { daily[d] = n.daily[d]; byDay[d] = n.byDay[d]; });
+    var B = { byDay: byDay, daily: daily };
+    SALES_SUM_KEYS.forEach(function(k) { B[k] = Object.keys(daily).reduce(function(s, d) { return s + (daily[d][k] || 0); }, 0); });
+    out[b] = B;
+  });
+  var allDays = [].concat.apply([], Object.values(out).map(function(b) { return Object.keys(b.daily); })).sort();
+  var full = !!old.fullMonth || (allDays[0] <= ym + "-03" && allDays[allDays.length - 1] >= ym + "-" + String(+last.slice(8) - 2).padStart(2, "0"));
+  return { branches: out, full: full, files: old.files || (old.file ? [old.file] : []), merged: true };
 }
 function loadSales(ym) { var f = path.join(SALES_DIR, ym + ".json"); return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, "utf8")) : null; }
 // sales of one month keyed by our branch names
@@ -1638,7 +1730,7 @@ function overviewText(y, m, forced) {
   var line = function(b) { return "  • " + b.branch + ": รายได้ " + baht(b.revenue) + " · ต้นทุน " + baht(b.variable + b.fixed + b.unset) + " · กำไร " + baht(b.profit) + (b.profitPct !== null ? " (" + (b.profitPct * 100).toFixed(1) + "%)" : ""); };
   return [
     (forced ? "📊" : "📈") + " Overview " + thMonthRange(y, m) + " พร้อมแล้ว" + (forced ? " (ออกก่อนเอกสารครบ)" : ""),
-    "รายได้ = รายได้ที่รับรู้ (บริการที่ทำแล้ว)"
+    "📝 ร่างเพื่อตรวจสอบ ไม่ใช่งบการเงิน · รายได้ = รายได้ที่รับรู้ (บริการที่ทำแล้ว)"
   ].concat(P.branches.map(line)).concat([
     "🏦 รวม: รายได้ " + baht(P.company.revenue) + " · กำไร " + baht(P.company.profit) + (P.company.profitPct !== null ? " (" + (P.company.profitPct * 100).toFixed(1) + "%)" : ""),
     "", "📊 Dashboard: " + BASE_URL + "/app (แท็บ 💹 P&L)", "⬇️ Excel: " + reportLink(y, m)
@@ -1693,7 +1785,14 @@ function checkMonth(y, m) {
   r.stmtNoSlip = rc.noSlip.map(function(l) { return { id: l.id, date: l.date, time: l.time, amount: l.out, account: acctLabelOf(lineAccount(reg, l)), desc: l.desc, counterparty: l.counterparty, candidates: l.candidates }; });
   r.notInStatement = rc.notInStatement.map(function(id) { var p = all.find(function(x) { return x.id === id; }); return p ? showId(p) : String(id); });
   r.missingStatements = rc.missingStatements;
-  r.ready = !r.missingBill.length && !r.noCategory.length && !r.pendingInternal.length && !r.unassigned.length && !r.noDate.length && !r.suspectDate.length && !r.duplicates.length && !r.recipientUnclear.length &&
+  // per account: slips must add up to what the statement shows (difference explained = acknowledged with a note)
+  var okd = (loadSettings().reconOk || {});
+  r.stmtDiff = statsRecon(y, m).accounts.filter(function(a) {
+    if (a.coverage !== "full" || Math.abs(a.diff) < 1) return false;
+    var k = okd[ymKey(y, m) + "|" + a.full];
+    return !(k && Math.abs(k.diff - a.diff) < 0.01);
+  }).map(function(a) { return { label: a.label, full: a.full, diff: a.diff, slipsTotal: a.slipsTotal, stmtExpense: a.stmtExpense }; });
+  r.ready = !r.stmtDiff.length && !r.missingBill.length && !r.noCategory.length && !r.pendingInternal.length && !r.unassigned.length && !r.noDate.length && !r.suspectDate.length && !r.duplicates.length && !r.recipientUnclear.length &&
     !r.stmtNoSlip.length && !r.notInStatement.length && !r.missingStatements.length;
   // numeric ids per problem + the records themselves (web page shows picture / details and fixes in place)
   var byShow = {};
@@ -1752,6 +1851,17 @@ function costTypeOf(cat, pnl) {
   return defaultCostType(cat);
 }
 function costYm(p) { return p.cost_month || (p.transaction_date || "").slice(0, 7); }
+function addMonths(ym, n) { var y = +ym.slice(0, 4), m = +ym.slice(5, 7) - 1 + n; return ymKey(y + Math.floor(m / 12), (m % 12 + 12) % 12 + 1); }
+// prepaid (rent, insurance …) with a number of months → an equal share in each month; otherwise the whole amount in its cost month
+function costShares(p) {
+  var n = parseInt(p.prepaid_months) || 0;
+  if (p.prepaid && n >= 1) {
+    var from = p.prepaid_from || costYm(p);
+    if (/^\d{4}-\d{2}$/.test(from)) { var out = []; for (var i = 0; i < n; i++) out.push({ ym: addMonths(from, i), frac: 1 / n }); return out; }
+  }
+  return [{ ym: costYm(p), frac: 1 }];
+}
+function costShareIn(p, ym) { var h = costShares(p).filter(function(s) { return s.ym === ym; })[0]; return h ? h.frac : 0; }
 // HQ share % per operating branch for one month (revenue mode = by that month's sales)
 function allocFor(ym, pnl, opBranches, revenue) {
   var md = pnl.months[ym] || {};
@@ -1803,15 +1913,18 @@ function pnlMonth(y, m) {
   // a branch whose petty-cash report is in: its spending counts from the report, so a bank top-up of its petty cash is just moving money
   var pettyIn = {};
   Object.keys(loadPetty().branches).forEach(function(raw) { var b = mapPosBranch(raw, reg, pnl); if (b && pettyCoverage(raw, ym) !== "none") pettyIn[b] = true; });
+  var prepaidOpen = [];
   loadPayments().forEach(function(p) {
-    if (costYm(p) !== ym) return;
+    var frac = costShareIn(p, ym);
+    if (!frac) return;
     var c = classify(p, reg);
     if (c.kind === "internal") return;
     if (c.kind === "petty_cash" && pettyIn[c.toBranch]) return;
+    if (p.prepaid && !(parseInt(p.prepaid_months) >= 1)) prepaidOpen.push(showId(p));
     var type = (p.cost_type && COST_TYPES.indexOf(p.cost_type) !== -1) ? p.cost_type : costTypeOf(c.category, pnl);
     c.alloc.forEach(function(a) {
       var bucket = direct[a.branch] || (hq.indexOf(a.branch) !== -1 ? hqCost : unassigned);
-      add(bucket, type, c.category, a.amount);
+      add(bucket, type, c.category, a.amount * frac);
     });
   });
   // cash spent from the shop's petty cash (no slips)
@@ -1853,7 +1966,9 @@ function pnlMonth(y, m) {
   var sum = function(f) { return r2(branches.reduce(function(s, b) { return s + b[f]; }, 0)); };
   var company = { revenue: sum("revenue"), variable: sum("variable"), fixed: sum("fixed"), unset: sum("unset"), capex: sum("capex"),
     billed: branches.some(function(b) { return b.billed !== null; }) ? r2(branches.reduce(function(s, b) { return s + (b.billed || 0); }, 0)) : null };
-  company.profit = r2(company.revenue - company.variable - company.fixed - company.unset);
+  // costs whose branch is unknown belong to no branch but are still the company's
+  company.unassigned = r2(unassigned.variable + unassigned.fixed + unassigned.unset);
+  company.profit = r2(company.revenue - company.variable - company.fixed - company.unset - company.unassigned);
   company.profitPct = company.revenue > 0 ? company.profit / company.revenue : null;
   var warnings = [];
   var missingRev = op.filter(function(b) { return !(Number(rev[b]) > 0); });
@@ -1862,14 +1977,15 @@ function pnlMonth(y, m) {
   if (!op.length) warnings.push("ยังไม่มีสาขาที่มียอดขาย — ติ๊กสาขาส่วนกลาง (HQ) ใน Dashboard → Settings");
   if (company.unset > 0) warnings.push("มีค่าใช้จ่ายที่ยังไม่ได้เลือก Fixed/Variable " + baht(company.unset) + " (นับเป็น fixed ไปก่อน)");
   var unassignedTotal = unassigned.variable + unassigned.fixed + unassigned.unset + unassigned.capex;
-  if (unassignedTotal > 0) warnings.push("ค่าใช้จ่ายที่ยังไม่รู้สาขา " + baht(unassignedTotal) + " ไม่ได้รวมในสาขาใด");
+  if (unassignedTotal > 0) warnings.push("ค่าใช้จ่ายที่ยังไม่รู้สาขา " + baht(unassignedTotal) + " ไม่อยู่ในสาขาใด (หักในยอดรวมบริษัทแล้ว)");
+  if (prepaidOpen.length) warnings.push("⏳ จ่ายล่วงหน้าที่ยังไม่ได้ใส่จำนวนเดือน (ยังลงเต็มก้อน): " + idList(prepaidOpen));
   if (al.fallbackEqual) warnings.push("ยังไม่มียอดขาย จึงหารต้นทุนส่วนกลางเท่า ๆ กันไปก่อน");
   return {
     ym: ym, year: y, month: m, branches: branches, company: company, hqBranches: hq, alloc: al,
     hqCost: { variable: r2(hqCost.variable), fixed: r2(hqCost.fixed), unset: r2(hqCost.unset), capex: r2(hqCost.capex) },
     unassigned: r2(unassignedTotal), warnings: warnings,
     salesFile: S.file,
-    caveat: "รายได้ = รายได้ที่รับรู้จากรีพอตขาย · ต้นทุน = สลิป/statement + petty cash — ยังไม่รวมรายการบัตรเครดิตรายตัว"
+    caveat: "รายได้ = รายได้ที่รับรู้จากรีพอตขาย · ต้นทุน = สลิป/statement + petty cash (จ่ายล่วงหน้าที่ใส่จำนวนเดือนแล้วจะหารรายเดือน) — ยังไม่รวมรายการบัตรเครดิตรายตัว ค่าเสื่อม และสต็อกยา"
   };
 }
 function idList(ids) { return ids.slice(0, 8).map(function(i) { return "#" + i; }).join(" ") + (ids.length > 8 ? " +" + (ids.length - 8) : ""); }
@@ -1884,6 +2000,7 @@ function readinessText(r) {
   if (r.stmtNoSlip.length) lines.push("🏦 มีใน statement แต่ไม่มีสลิป: " + r.stmtNoSlip.length + " รายการ (" + baht(r.stmtNoSlip.reduce(function(s, l) { return s + l.amount; }, 0)) + ")");
   if (r.notInStatement.length) lines.push("🔍 สลิปที่ไม่เจอใน statement: " + r.notInStatement.length + " — " + idList(r.notInStatement));
   if (r.missingStatements.length) lines.push("📄 ยังไม่มี statement: " + r.missingStatements.join(", "));
+  if ((r.stmtDiff || []).length) lines.push("🧮 ยอดสลิปไม่ตรงกับ statement: " + r.stmtDiff.map(function(a) { return a.label.split(" · ")[0] + " " + (a.diff > 0 ? "+" : "") + baht(a.diff); }).join(", "));
   if (r.suspectDate.length) lines.push("📅 ปีน่าสงสัย (ห่างจากวันอัปโหลด): " + r.suspectDate.length + " — " + idList(r.suspectDate.map(function(x) { return x.display_id; })));
   if (r.unassigned.length) lines.push("🆕 บัญชียังไม่ระบุสาขา: " + r.unassigned.slice(0, 5).join(", ") + (r.unassigned.length > 5 ? " +" + (r.unassigned.length - 5) : ""));
   if (r.pendingInternal.length) lines.push("🔁 รอยืนยันโอนภายใน: " + r.pendingInternal.length + " — " + idList(r.pendingInternal));
@@ -2054,7 +2171,7 @@ async function makeReport(year, month) {
     const s5 = wb.addWorksheet("P&L by Branch");
     var lastP = String.fromCharCode(65 + Math.min(P.branches.length + 1, 25));
     s5.mergeCells("A1:" + lastP + "1");
-    var t5 = s5.getCell("A1"); t5.value = "P&L by Branch — " + label;
+    var t5 = s5.getCell("A1"); t5.value = "P&L by Branch — " + label + " (ร่างเพื่อตรวจสอบ ไม่ใช่งบการเงิน)";
     t5.font={size:13,bold:true,color:{argb:"FFFFFFFF"}}; t5.fill={type:"pattern",pattern:"solid",fgColor:{argb:"FF2E7D32"}}; t5.alignment={horizontal:"center"}; s5.getRow(1).height=28;
     s5.addRow([P.caveat]).getCell(1).font = { italic: true, color: { argb: "FF757575" } };
     styleHdr(s5.addRow([""].concat(P.branches.map(function(b){ return b.branch; })).concat(["Company"])), "FF2E7D32");
@@ -2078,6 +2195,7 @@ async function makeReport(year, month) {
     pctRow("CM %", "cmPct");
     money("Fixed cost", "fixed", C.fixed);
     money("Not classified (counted as fixed)", "unset", C.unset);
+    if (C.unassigned) money("Branch unknown (company only)", "_none", C.unassigned);
     money("  of which HQ share", "hqShare", "");
     pctRow("  HQ share %", "hqSharePct");
     money("Operating profit", "profit", C.profit, true);
@@ -2655,7 +2773,7 @@ app.get("/api/slips", auth, function(req, res) {
   if (year && month) {
     var wantYm = ymKey(year, month);
     list = list.filter(function(p) {
-      if (req.query.by === "cost" && p.cost_month) return p.cost_month === wantYm;
+      if (req.query.by === "cost") return costShareIn(p, wantYm) > 0;
       if (!p.transaction_date) return req.query.nodate === "1";
       var d = parseISO(p.transaction_date);
       return d.getFullYear() === year && d.getMonth()+1 === month;
@@ -2666,7 +2784,7 @@ app.get("/api/slips", auth, function(req, res) {
   var all = loadPayments();
   res.json(list.map(function(p) {
     var c = classify(p, reg);
-    return Object.assign({}, p, { _cls: {
+    return Object.assign({}, p, req.query.by === "cost" && year && month ? { _share: costShareIn(p, ymKey(year, month)) } : {}, { _cls: {
       kind: c.kind, via: c.via, fromBranch: c.fromBranch, toBranch: c.toBranch, category: c.category,
       alloc: c.alloc, pending: c.pending, needsBill: c.needsBill,
       newAcct: !!(c.from && !c.from.branch),
@@ -2698,7 +2816,11 @@ function statsRecon(y, m) {
     mine.forEach(function(p) { counted[p.id] = true; });
     var slipsTotal = round2(mine.reduce(function(s, p) { return s + (Number(p.amount) || 0); }, 0));
     var stmtExpense = round2(a.moneyOut - internalOut - ignored);
-    return { label: a.label, coverage: a.coverage, moneyOut: a.moneyOut, internalOut: internalOut, ignored: ignored, stmtExpense: stmtExpense, slips: mine.length, slipsTotal: slipsTotal, diff: round2(slipsTotal - stmtExpense), noSlip: a.noSlip };
+    // slips of this month whose bank line is in another month (and the reverse) are timing, not a difference
+    var crossSlips = round2(mine.reduce(function(s, p) { var ld = rc.slipLineDate[p.id]; return s + (ld && ld.slice(0, 7) !== ym ? Number(p.amount) || 0 : 0); }, 0));
+    var diff = round2((slipsTotal - crossSlips) - (stmtExpense - (a.crossOut || 0)));
+    return { label: a.label, full: a.full, coverage: a.coverage, moneyOut: a.moneyOut, internalOut: internalOut, ignored: ignored, stmtExpense: stmtExpense, slips: mine.length, slipsTotal: slipsTotal,
+      otherMonth: round2(crossSlips - (a.crossOut || 0)), diff: diff, noSlip: a.noSlip };
   });
   var unchecked = monthSlips.filter(function(p) { return !counted[p.id]; });
   var byAcct = {};
@@ -2714,6 +2836,25 @@ function statsRecon(y, m) {
     noSlip: rc.noSlip.map(function(l) { return { date: l.date, amount: l.out, account: l.bank + " " + l.account, desc: l.desc || l.type || "" }; }),
     missingStatements: rc.missingStatements };
 }
+// "this account's difference is explained" — kept only while the difference stays the same
+app.post("/api/recon-ok", auth, function(req, res) {
+  var y = parseInt(req.body.year), m = parseInt(req.body.month), full = String(req.body.full || ""), note = String(req.body.note || "").trim();
+  if (!y || !m || !full) return res.status(400).json({ error: "year, month and account needed" });
+  if (!note) return res.status(400).json({ error: "say why the difference is OK" });
+  var a = statsRecon(y, m).accounts.find(function(x) { return x.full === full; });
+  if (!a) return res.status(404).json({ error: "account not found for this month" });
+  var st = loadSettings();
+  st.reconOk = st.reconOk || {};
+  st.reconOk[ymKey(y, m) + "|" + full] = { diff: a.diff, note: note, at: new Date().toISOString() };
+  saveSettings(st);
+  res.json({ ok: true });
+});
+app.get("/api/changes", auth, function(req, res) {
+  var pm = prevMonthOf(bkkNow().y, bkkNow().m);
+  var ym = ymKey(parseInt(req.query.year) || pm.y, parseInt(req.query.month) || pm.m);
+  var log = loadJsonFile(CHANGES_FILE, null) || [];
+  res.json({ ym: ym, sentAt: (loadSchedule().months[ym] || {}).sentAt || null, changes: log.filter(function(e) { return (e.months || []).indexOf(ym) !== -1; }).reverse() });
+});
 app.get("/api/stats/recon", auth, function(req, res) {
   var pm = prevMonthOf(bkkNow().y, bkkNow().m);
   res.json(statsRecon(parseInt(req.query.year) || pm.y, parseInt(req.query.month) || pm.m));
@@ -3361,7 +3502,7 @@ app.patch("/api/slips/:id", auth, function(req, res) {
   var list = loadPayments();
   var idx = list.findIndex(function(p) { return String(p.id) === String(req.params.id); });
   if (idx === -1) return res.status(404).json({ error: "not found" });
-  var allowed = ["amount","transaction_date","transaction_time","bank_from","account_from","bank_to","account_to","recipient_name","purpose","reference_number","category","evidence_note","date_ok","dup_ok","recipient_ok","cost_type","cost_month","stmt_ok"];
+  var allowed = ["amount","transaction_date","transaction_time","bank_from","account_from","bank_to","account_to","recipient_name","purpose","reference_number","category","evidence_note","date_ok","dup_ok","recipient_ok","cost_type","cost_month","stmt_ok","prepaid","prepaid_from","prepaid_months"];
   var newName = req.body.recipient_name;
   if (newName !== undefined && newName && list[idx].recipient_name && newName !== list[idx].recipient_name && !list[idx].recipient_read) {
     list[idx].recipient_read = list[idx].recipient_name; // what the AI read — used to auto-correct the same misread next time
@@ -3373,6 +3514,14 @@ app.patch("/api/slips/:id", auth, function(req, res) {
   if (!list[idx].cost_type) delete list[idx].cost_type;
   if (list[idx].cost_month && !/^\d{4}-\d{2}$/.test(list[idx].cost_month)) delete list[idx].cost_month;
   if (!list[idx].cost_month) delete list[idx].cost_month;
+  // prepaid: flag + (optional) first month and number of months to spread over
+  if (!list[idx].prepaid) { delete list[idx].prepaid; delete list[idx].prepaid_from; delete list[idx].prepaid_months; }
+  else {
+    list[idx].prepaid = true;
+    if (!/^\d{4}-\d{2}$/.test(list[idx].prepaid_from || "")) delete list[idx].prepaid_from;
+    var pm = parseInt(list[idx].prepaid_months);
+    if (pm >= 1 && pm <= 120) list[idx].prepaid_months = pm; else delete list[idx].prepaid_months;
+  }
   if (list[idx].category) {
     var catsP = loadCategories();
     if (catsP.indexOf(list[idx].category) === -1) list[idx].category = null;
