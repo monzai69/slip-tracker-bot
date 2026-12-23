@@ -1754,6 +1754,21 @@ function inMonth(p, y, m) {
 }
 function baht(n) { return "฿" + Number(n || 0).toLocaleString("th-TH", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
 
+// Statement vs slips per account, minus what the readiness list already shows on its own:
+// bank lines with no slip (bank > slips) and slips the bank never shows (slips > bank).
+function unexplainedDiffs(y, m, rc) {
+  rc = rc || reconMonth(y, m);
+  var reg = loadAccounts(), all = loadPayments(), ym = ymKey(y, m);
+  var notIn = {};
+  rc.notInStatement.forEach(function(id) { notIn[id] = true; });
+  return statsRecon(y, m).accounts.filter(function(a) { return a.coverage === "full"; }).map(function(a) {
+    var noSlipOut = rc.noSlip.filter(function(l) { return l.account === a.full; }).reduce(function(s, l) { return s + (l.out || 0); }, 0);
+    var acct = reg.accounts.find(function(x) { return x.full === a.full; });
+    var notInAmt = all.filter(function(p) { return notIn[p.id] && (p.transaction_date || "").slice(0, 7) === ym && findAccount(reg, p.bank_from, p.account_from) === acct && classify(p, reg).kind === "expense"; })
+      .reduce(function(s, p) { return s + (Number(p.amount) || 0); }, 0);
+    return { label: a.label, full: a.full, diff: a.diff, unexplained: round2(a.diff + noSlipOut - notInAmt), slipsTotal: a.slipsTotal, stmtExpense: a.stmtExpense };
+  });
+}
 function checkMonth(y, m) {
   var reg = syncAccounts();
   var all = loadPayments();
@@ -1785,13 +1800,13 @@ function checkMonth(y, m) {
   r.stmtNoSlip = rc.noSlip.map(function(l) { return { id: l.id, date: l.date, time: l.time, amount: l.out, account: acctLabelOf(lineAccount(reg, l)), desc: l.desc, counterparty: l.counterparty, candidates: l.candidates }; });
   r.notInStatement = rc.notInStatement.map(function(id) { var p = all.find(function(x) { return x.id === id; }); return p ? showId(p) : String(id); });
   r.missingStatements = rc.missingStatements;
-  // per account: slips must add up to what the statement shows (difference explained = acknowledged with a note)
+  // per account: slips must add up to the statement (the bank is the truth) — only the part not already listed above
   var okd = (loadSettings().reconOk || {});
-  r.stmtDiff = statsRecon(y, m).accounts.filter(function(a) {
-    if (a.coverage !== "full" || Math.abs(a.diff) < 1) return false;
+  r.stmtDiff = unexplainedDiffs(y, m, rc).filter(function(a) {
+    if (Math.abs(a.unexplained) < 1) return false;
     var k = okd[ymKey(y, m) + "|" + a.full];
-    return !(k && Math.abs(k.diff - a.diff) < 0.01);
-  }).map(function(a) { return { label: a.label, full: a.full, diff: a.diff, slipsTotal: a.slipsTotal, stmtExpense: a.stmtExpense }; });
+    return !(k && Math.abs(k.diff - a.unexplained) < 0.01);
+  });
   r.ready = !r.stmtDiff.length && !r.missingBill.length && !r.noCategory.length && !r.pendingInternal.length && !r.unassigned.length && !r.noDate.length && !r.suspectDate.length && !r.duplicates.length && !r.recipientUnclear.length &&
     !r.stmtNoSlip.length && !r.notInStatement.length && !r.missingStatements.length;
   // numeric ids per problem + the records themselves (web page shows picture / details and fixes in place)
@@ -2000,7 +2015,7 @@ function readinessText(r) {
   if (r.stmtNoSlip.length) lines.push("🏦 มีใน statement แต่ไม่มีสลิป: " + r.stmtNoSlip.length + " รายการ (" + baht(r.stmtNoSlip.reduce(function(s, l) { return s + l.amount; }, 0)) + ")");
   if (r.notInStatement.length) lines.push("🔍 สลิปที่ไม่เจอใน statement: " + r.notInStatement.length + " — " + idList(r.notInStatement));
   if (r.missingStatements.length) lines.push("📄 ยังไม่มี statement: " + r.missingStatements.join(", "));
-  if ((r.stmtDiff || []).length) lines.push("🧮 ยอดสลิปไม่ตรงกับ statement: " + r.stmtDiff.map(function(a) { return a.label.split(" · ")[0] + " " + (a.diff > 0 ? "+" : "") + baht(a.diff); }).join(", "));
+  if ((r.stmtDiff || []).length) lines.push("🧮 ยอดสลิปไม่ตรงกับ statement (ยังไม่รู้สาเหตุ): " + r.stmtDiff.map(function(a) { return a.label.split(" · ")[0] + " " + (a.unexplained > 0 ? "+" : "") + baht(a.unexplained); }).join(", "));
   if (r.suspectDate.length) lines.push("📅 ปีน่าสงสัย (ห่างจากวันอัปโหลด): " + r.suspectDate.length + " — " + idList(r.suspectDate.map(function(x) { return x.display_id; })));
   if (r.unassigned.length) lines.push("🆕 บัญชียังไม่ระบุสาขา: " + r.unassigned.slice(0, 5).join(", ") + (r.unassigned.length > 5 ? " +" + (r.unassigned.length - 5) : ""));
   if (r.pendingInternal.length) lines.push("🔁 รอยืนยันโอนภายใน: " + r.pendingInternal.length + " — " + idList(r.pendingInternal));
@@ -2841,11 +2856,11 @@ app.post("/api/recon-ok", auth, function(req, res) {
   var y = parseInt(req.body.year), m = parseInt(req.body.month), full = String(req.body.full || ""), note = String(req.body.note || "").trim();
   if (!y || !m || !full) return res.status(400).json({ error: "year, month and account needed" });
   if (!note) return res.status(400).json({ error: "say why the difference is OK" });
-  var a = statsRecon(y, m).accounts.find(function(x) { return x.full === full; });
+  var a = unexplainedDiffs(y, m).find(function(x) { return x.full === full; });
   if (!a) return res.status(404).json({ error: "account not found for this month" });
   var st = loadSettings();
   st.reconOk = st.reconOk || {};
-  st.reconOk[ymKey(y, m) + "|" + full] = { diff: a.diff, note: note, at: new Date().toISOString() };
+  st.reconOk[ymKey(y, m) + "|" + full] = { diff: a.unexplained, note: note, at: new Date().toISOString() };
   saveSettings(st);
   res.json({ ok: true });
 });
