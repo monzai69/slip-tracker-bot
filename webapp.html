@@ -261,10 +261,13 @@ textarea{width:100%;padding:10px;border:1px solid var(--border);border-radius:10
       </div>
       <div class="small mt">Tap ✕ on a chip to remove. Changes apply to AI picks immediately; existing transactions keep their category.</div>
     </div>
+    <div class="section-title mt">🏷 Fixed / variable by category <span class="small">(for P&amp;L)</span></div>
+    <div class="card"><div id="costTypeRows"><div class="small">Loading…</div></div><div class="small mt">Fixed = about the same every month whatever the sales (rent, salary, insurance, repairs). Variable = goes up and down with sales (medicine, doctor fee, commission). Investment = not a cost of the month (equipment, renovation). "Not classified" counts as fixed until you choose. A single slip can be changed in ✏️ Edit.</div></div>
   </div>
 
   <!-- P&L DASHBOARD -->
   <div class="view hidden" id="view-dash">
+    <div style="background:#FFF3E0;border:1px solid #FFB74D;color:#E65100;border-radius:10px;padding:8px 12px;margin-bottom:8px;font-weight:700;font-size:14px">📝 ร่างเพื่อตรวจสอบ ไม่ใช่งบการเงิน<div style="font-weight:400;font-size:12px;color:#795548">ใช้ดูภาพรวมและหาจุดผิด — งบจริงให้นักบัญชีปิด (ยังไม่รวมค่าเสื่อม สต็อกยา และรายการบัตรเครดิตรายตัว)</div></div>
     <div class="row"><select id="dashMonth" onchange="loadDash()" style="flex:1"></select></div>
     <div class="card mt" id="ovBox"><div class="small">Checking documents…</div></div>
     <div class="small mt" id="dashCaveat"></div>
@@ -299,8 +302,6 @@ textarea{width:100%;padding:10px;border:1px solid var(--border);border-radius:10
     </div>
     <div class="section-title">👥 Payroll split by branch</div>
     <div class="card" id="payrollBox"><div class="small">Loading…</div></div>
-    <div class="section-title">🏷 Fixed / variable by category</div>
-    <div class="card"><div id="costTypeRows"></div><div class="small mt">"Not classified" counts as fixed until you choose. A single slip can be changed in ✏️ Edit.</div></div>
   </div>
 
   <!-- REPORT -->
@@ -728,7 +729,8 @@ var SLIP_FLAGS = [
   ["noPurpose", "✍️ No purpose", function(p){ return !String(p.purpose||"").trim(); }],
   ["noCat", "🏷 No category", function(p, c){ return c.kind!=="internal" && !(c.category||p.category); }],
   ["internal", "🔁 Internal", function(p, c){ return c.kind==="internal"; }],
-  ["noImage", "📸 No slip picture", function(p){ return !p.imageFile; }]
+  ["noImage", "📸 No slip picture", function(p){ return !p.imageFile; }],
+  ["prepaid", "⏳ Paid in advance", function(p){ return !!p.prepaid; }]
 ];
 function slipAcct(p){ var c = p._cls||{}; return c.fromAcct || ((p.bank_from||"?")+" ****"+String(p.account_from||"????").replace(/\D/g,"").slice(-4)); }
 function setSlipFilter(k, v) {
@@ -806,6 +808,8 @@ function clsChips(p) {
   if (c.noFromAcct) out += '<span class="tag tag-new">⚠️ sender account number unreadable — fix "From Acct" with ✏️ Edit</span> ';
   else if (c.newAcct) out += '<span class="tag tag-new">🆕 account branch not set</span> ';
   if (c.duplicateOf) out += '<span class="tag tag-new">♊ maybe duplicate of #'+esc(c.duplicateOf)+'</span> ';
+  if (p.prepaid) out += '<span class="tag '+(p.prepaid_months?'tag-br':'tag-new')+'">⏳ Paid in advance'+(p.prepaid_months?' · '+fmtB(Math.round((Number(p.amount)||0)/p.prepaid_months))+'/month × '+p.prepaid_months+' from '+esc(p.prepaid_from||p.cost_month||String(p.transaction_date||"").slice(0,7)):' — months not set yet')+'</span> ';
+  if (p._share && p._share < 1) out += '<span class="tag tag-br">this month: '+fmtB(Math.round((Number(p.amount)||0)*p._share))+'</span> ';
   if (c.toSimilar) out += '<span class="tag tag-new">⚠️ to ****'+esc(String(p.account_to||"").replace(/\D/g,"").slice(-4))+' — usually ****'+esc(c.toSimilar)+'?</span> ';
   if (c.recipientUnclear) out += '<span class="tag tag-new">❓ recipient unclear — fix with ✏️ Edit</span> ';
 
@@ -1052,7 +1056,10 @@ function openEdit(id) {
     '<div class="field"><label>Internal transfer?</label><select id="ef_internal" data-was="'+iv+'">'+intOpts+'</select></div>' +
     '<div class="acct-row" style="margin:0 0 10px"><div class="field" style="margin:0"><label>Cost type (P&L)</label><select id="ef_cost_type">'+
       [["","🤖 By category"],["fixed","Fixed"],["variable","Variable"],["capex","Investment (capex)"],["unset","Not classified"]].map(function(o){ return '<option value="'+o[0]+'"'+((p.cost_type||"")===o[0]?' selected':'')+'>'+o[1]+'</option>'; }).join("")+
-    '</select></div><div class="field" style="margin:0"><label>Cost month (blank = slip date)</label><input id="ef_cost_month" type="month" value="'+esc(p.cost_month||"")+'"></div></div>' + fields.map(function(f) {
+    '</select></div><div class="field" style="margin:0"><label>Cost month (blank = slip date)</label><input id="ef_cost_month" type="month" value="'+esc(p.cost_month||"")+'"></div></div>' +
+    '<div class="field"><label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="ef_prepaid" style="width:auto"'+(p.prepaid?' checked':'')+' onchange="document.getElementById(\'ef_prepaid_box\').style.display=this.checked?\'\':\'none\'"> ⏳ Paid in advance — spread over several months (rent, insurance…)</label>'+
+      '<div id="ef_prepaid_box" class="acct-row" style="margin:6px 0 0;'+(p.prepaid?'':'display:none')+'"><div class="field" style="margin:0"><label>First month</label><input id="ef_prepaid_from" type="month" value="'+esc(p.prepaid_from||"")+'"></div>'+
+      '<div class="field" style="margin:0"><label>Number of months (blank = decide later)</label><input id="ef_prepaid_months" type="number" min="1" max="120" inputmode="numeric" value="'+esc(p.prepaid_months||"")+'"></div></div></div>' + fields.map(function(f) {
     return '<div class="field"><label>'+f[1]+'</label><input id="ef_'+f[0]+'" type="'+f[2]+'" value="'+((p[f[0]]!==null&&p[f[0]]!==undefined)?esc(p[f[0]]):"")+'"></div>';
   }).join("");
   if (p.recipient_read && p.recipient_read !== p.recipient_name) document.getElementById("editFields").insertAdjacentHTML("afterbegin", '<div class="small" style="margin-bottom:8px">✏️ AI first read the recipient as "'+esc(p.recipient_read)+'" — remembered, so the same misread is corrected automatically next time.</div>');
@@ -1070,6 +1077,9 @@ function saveEdit() {
   body.category = cv===""?null:cv;
   body.cost_type = document.getElementById("ef_cost_type").value || null;
   body.cost_month = document.getElementById("ef_cost_month").value || null;
+  body.prepaid = document.getElementById("ef_prepaid").checked;
+  body.prepaid_from = body.prepaid ? (document.getElementById("ef_prepaid_from").value || null) : null;
+  body.prepaid_months = body.prepaid ? (parseInt(document.getElementById("ef_prepaid_months").value) || null) : null;
   var ie = document.getElementById("ef_internal");
   var id = editId;
   api("PATCH","/api/slips/"+id, body).then(function(){
@@ -1190,9 +1200,10 @@ function statsAgg(list, branch) {
   list.forEach(function(p) {
     var c = p._cls || {};
     if (c.kind === "internal") return;
-    var amt = Number(p.amount) || 0;
+    var share = (p._share === undefined || p._share === null) ? 1 : p._share; // paid-in-advance slips: only this month's share
+    var amt = (Number(p.amount) || 0) * share;
     if (branch && branch !== "all") {
-      amt = (c.alloc || []).filter(function(a){ return a.branch === branch; }).reduce(function(s,a){ return s + a.amount; }, 0);
+      amt = (c.alloc || []).filter(function(a){ return a.branch === branch; }).reduce(function(s,a){ return s + a.amount; }, 0) * share;
       if (amt <= 0) return;
     }
     var k = c.category || p.category || "Uncategorized";
@@ -1241,9 +1252,9 @@ function renderStatsRecon(d, by) {
     h += '<div style="overflow-x:auto;margin-top:8px"><table class="stats-table" style="font-size:13px"><tr><th>Account</th><th>Spent (bank)</th><th>Slips</th><th>Diff</th></tr>'+
       d.accounts.map(function(a){
         var ok = Math.abs(a.diff) < 1;
-        return '<tr><td>'+esc(a.label)+(a.coverage!=="full"?'<div class="small">'+(a.coverage==="partial"?"◐ part of month":"❌ no statement")+'</div>':'')+'</td><td class="num"><b>'+fmtB(a.stmtExpense)+'</b><div class="small">out '+fmtB(a.moneyOut)+'<br>− own '+fmtB(a.internalOut+a.ignored)+'</div></td><td class="num">'+fmtB(a.slipsTotal)+'<div class="small">'+a.slips+' slips</div></td><td class="num" style="color:'+(ok?"#1B8A4C":"#C62828")+'">'+(ok?"✅":(a.diff>0?"+":"")+fmtB(a.diff))+'</td></tr>';
+        return '<tr><td>'+esc(a.label)+(a.coverage!=="full"?'<div class="small">'+(a.coverage==="partial"?"◐ part of month":"❌ no statement")+'</div>':'')+'</td><td class="num"><b>'+fmtB(a.stmtExpense)+'</b><div class="small">out '+fmtB(a.moneyOut)+'<br>− own '+fmtB(a.internalOut+a.ignored)+'</div></td><td class="num">'+fmtB(a.slipsTotal)+'<div class="small">'+a.slips+' slips'+(Math.abs(a.otherMonth||0)>=1?'<br>'+(a.otherMonth>0?'−':'+')+' '+fmtB(Math.abs(a.otherMonth))+' paid across month end':'')+'</div></td><td class="num" style="color:'+(ok?"#1B8A4C":"#C62828")+'">'+(ok?"✅":(a.diff>0?"+":"")+fmtB(a.diff))+'</td></tr>';
       }).join("")+'</table></div>'+
-      '<div class="small mt">Spent (bank) = money out in the statement − transfers to our own accounts (and lines you set aside) · Diff + = slips more than the bank paid out (duplicate or wrong account) · Diff − = bank paid out more than the slips (slip missing). Small differences can come from payments on the first/last day of the month.</div>';
+      '<div class="small mt">Spent (bank) = money out in the statement − transfers to our own accounts (and lines you set aside) · Diff + = slips more than the bank paid out (duplicate or wrong account) · Diff − = bank paid out more than the slips (slip missing). Payments on the last/first day whose bank line is in the other month are already taken into account.</div>';
   } else h += '<div class="small mt">No bank statements for this month yet — nothing to check against.</div>';
   if (d.ownTransfer.length) h += '<div class="rdy-title mt">🔁 Counted as expense, but the bank says it went to our own account ('+d.ownTransfer.length+')</div>'+
     d.ownTransfer.map(function(x){ return '<div class="small">'+link(x)+' · '+esc(x.date)+' · <b>'+fmtB(x.amount)+'</b> · '+esc(x.category||"no category")+' → '+esc(x.to)+'</div>'; }).join("");
@@ -1261,6 +1272,7 @@ function loadStats() {
   var py = m === 1 ? y - 1 : y, pm = m === 1 ? 12 : m - 1;
   var by = document.getElementById("statsBy").value || "date";
   var q = by === "cost" ? "&by=cost" : "";
+  loadCostTypes();
   Promise.all([
     api("GET","/api/slips?year="+y+"&month="+m+q),
     api("GET","/api/slips?year="+py+"&month="+pm+q),
@@ -1309,7 +1321,7 @@ function renderCatChips() {
 }
 function saveCats() {
   api("POST","/api/categories",{categories:CATS}).then(function(d) {
-    if (d.ok) { CATS = d.categories; renderCatChips(); toast("🏷 Categories saved"); }
+    if (d.ok) { CATS = d.categories; renderCatChips(); loadCostTypes(); toast("🏷 Categories saved"); }
     else toast("❌ "+(d.error||"error"));
   });
 }
@@ -1576,6 +1588,10 @@ function loadReadiness() {
         '<button class="btn btn-blue btn-sm" onclick="rdyEdit('+p.id+')">✏️ Fix</button>'+
         '<button class="btn btn-gray btn-sm" onclick="markSlip('+p.id+',{stmt_ok:true})">It is correct</button>'+
         '<button class="btn btn-red btn-sm" onclick="delDup('+p.id+',\''+esc(slipLabel(p))+'\')">🗑 Delete</button>'); })));
+    if ((r.stmtDiff||[]).length) secs.push('<div class="rdy-sec"><div class="rdy-title">🧮 Slips do not match the bank statement — cause unknown <span class="badge">'+r.stmtDiff.length+'</span></div>'+
+      '<div class="small">The bank statement is the truth: fix the slips to match it. This is the difference left after the items listed above. + = slips more than the bank (duplicate, wrong account, wrong amount, or a transfer to our own account recorded as an expense) · − = the bank paid more than the slips.</div>'+
+      r.stmtDiff.map(function(a){ return '<div class="rdy-row"><div class="rdy-info"><div><b>'+esc(a.label)+'</b></div><div class="small">bank '+fmtB(a.stmtExpense)+' · slips '+fmtB(a.slipsTotal)+' · unexplained <b style="color:#C62828">'+(a.unexplained>0?"+":"")+fmtB(a.unexplained)+'</b></div>'+
+        '<div class="row" style="margin-top:6px"><button class="btn btn-blue btn-sm" onclick="goStatsMonth()">📊 See in Stats</button><button class="btn btn-gray btn-sm" onclick="reconOk(\''+esc(a.full)+'\','+a.unexplained+')">✅ Difference is OK (say why)</button></div></div></div>'; }).join("")+'</div>');
     if ((r.missingStatements||[]).length) secs.push('<div class="rdy-sec"><div class="rdy-title">📄 Statement missing <span class="badge">'+r.missingStatements.length+'</span></div><div class="small">'+r.missingStatements.map(esc).join("<br>")+'<br>→ put this month\'s statement in the Drive folder (or upload it below)</div></div>');
     secs.push(rdySection("📅 No date", "", (it.noDate||[]).map(S).filter(Boolean).map(function(p){ return slipRow(p,
         '<button class="btn btn-blue btn-sm" onclick="rdyEdit('+p.id+')">✏️ Add date</button>'); })));
@@ -1584,7 +1600,35 @@ function loadReadiness() {
     var foot = [];
     if (r.inbox) foot.push("📥 "+r.inbox+" image(s) still in inbox (doesn't block)");
     foot.push(r.sentAt ? "📨 Auto report sent "+new Date(r.sentAt).toLocaleString("th-TH") : (r.recipientSet ? "🔔 Auto report goes to LINE when ready" : "🔕 No LINE recipient — type /notify here in your private chat with the bot"));
-    box.innerHTML = head + secs.join("") + '<div class="small mt">'+foot.join("<br>")+'</div>';
+    box.innerHTML = head + secs.join("") + '<div class="small mt">'+foot.join("<br>")+'</div><div id="changesBox"></div>';
+    if (r.sentAt) loadChanges(y, m);
+  });
+}
+function reconOk(full, diff) {
+  var note = prompt("Why is the difference of "+fmtB(diff)+" OK? (e.g. refund, fee paid by card)");
+  if (!note || !note.trim()) return;
+  var y = document.getElementById("repYear").value, m = document.getElementById("repMonth").value;
+  api("POST","/api/recon-ok",{year:+y,month:+m,full:full,note:note}).then(function(d){ if (d.ok) { toast("✅ Noted"); loadReadiness(); } else toast("❌ "+(d.error||"error")); });
+}
+function goStatsMonth() {
+  var y = document.getElementById("repYear").value, m = document.getElementById("repMonth").value;
+  var sel = document.getElementById("statsMonth"), v = (+y)+"-"+(+m);
+  if (sel && ![].some.call(sel.options, function(o){ return o.value===v; })) sel.insertAdjacentHTML("beforeend", '<option value="'+v+'">'+v+'</option>');
+  if (sel) sel.value = v;
+  switchTab("stats");
+  setTimeout(function(){ var el = document.getElementById("statsRecon"); if (el) el.scrollIntoView({behavior:"smooth"}); }, 600);
+}
+// changes made after this month's report was sent (closed month)
+function loadChanges(y, m) {
+  api("GET","/api/changes?year="+y+"&month="+m).then(function(d){
+    var el = document.getElementById("changesBox"); if (!el || !d.changes.length) return;
+    var val = function(v){ return v===null||v===undefined||v===""?"—":(typeof v==="object"?JSON.stringify(v):String(v)); };
+    el.innerHTML = '<div class="rdy-sec"><div class="rdy-title">✏️ Changed after the report was sent <span class="badge">'+d.changes.length+'</span></div><div class="small">The numbers already sent for this month are different now.</div>'+
+      d.changes.slice(0,50).map(function(e){
+        var what = e.action==="added" ? "added "+fmtB(e.amount) : e.action==="deleted" ? "deleted "+fmtB(e.amount)+(e.recipient?" ("+esc(e.recipient)+")":"") :
+          e.changes.map(function(c){ return esc(c.field)+": "+esc(val(c.from))+" → "+esc(val(c.to)); }).join(" · ");
+        return '<div class="small">'+esc(new Date(e.at).toLocaleString("th-TH"))+' · #'+esc(e.display_id)+' · '+what+'</div>';
+      }).join("")+'</div>';
   });
 }
 function stmtRow(l) {
@@ -1809,7 +1853,7 @@ function loadDash() {
     document.getElementById("dashWarn").innerHTML = P.warnings.map(function(w){ return '<div class="warn">⚠️ '+esc(w)+'</div>'; }).join("");
     var line = function(lbl, v, cls){ return '<div class="pl-line'+(cls?' '+cls:'')+'"><span>'+lbl+'</span><span>'+v+'</span></div>'; };
     var card = function(b, title, isCo) {
-      var cost = b.variable + b.fixed + b.unset;
+      var cost = b.variable + b.fixed + b.unset + (b.unassigned || 0);
       return '<div class="pl-card"><h4><span>'+esc(title)+'</span><span class="pl-profit '+(b.profit>=0?'pos':'neg')+'">'+fmtB(b.profit)+'</span></h4>'+
         '<div class="small" style="margin-bottom:6px">operating profit '+pct(b.profitPct)+'</div>'+
         line("Revenue (recognised)", fmtB(b.revenue))+
@@ -1819,6 +1863,7 @@ function loadDash() {
         (isCo?'':line("Contribution margin", fmtB(b.cm)+" ("+pct(b.cmPct)+")", "total"))+
         line("Fixed cost", fmtB(b.fixed))+
         (b.unset? line("Not classified", fmtB(b.unset)) : '')+
+        (b.unassigned? line("Branch unknown", fmtB(b.unassigned)) : '')+
         (isCo?'':line("of which HQ share ("+b.hqSharePct.toFixed(1)+"%)", fmtB(b.hqShare), "sub"))+
         line("Total cost", fmtB(cost), "total")+
         (isCo?'':line("Break-even sales", b.breakeven===null?"–":fmtB(b.breakeven))+line("Margin of safety", pct(b.mos)))+
@@ -1838,7 +1883,7 @@ function loadDash() {
           return '<td class="num">'+(c? (c.pctOfRevenue!==null? pct(c.pctOfRevenue) : '') + '<div class="small">'+fmtB(c.amount)+'</div>' : '–')+'</td>';
         }).join("")+'</tr>';
       }).join("")+'</table>' : '<div class="empty small">No costs this month</div>';
-    renderRevenueInputs(); renderHq(); renderCostTypes(); loadPayrollBox(); loadOverviewBox(); loadPettyCats();
+    renderRevenueInputs(); renderHq(); loadPayrollBox(); loadOverviewBox(); loadPettyCats();
     loadChartJs(drawDashCharts);
   });
 }
@@ -1856,7 +1901,7 @@ function drawDashCharts() {
   var has = function(t){ return t.company.revenue > 0; };
   var sets = [
     { label: "Sales", data: T.map(function(t){ return has(t) ? t.company.revenue : null; }), borderColor: CLR.revenue, backgroundColor: CLR.revenue },
-    { label: "Total cost", data: T.map(function(t){ return has(t) ? t.company.variable+t.company.fixed+t.company.unset : null; }), borderColor: CLR.variable, backgroundColor: CLR.variable },
+    { label: "Total cost", data: T.map(function(t){ return has(t) ? t.company.variable+t.company.fixed+t.company.unset+(t.company.unassigned||0) : null; }), borderColor: CLR.variable, backgroundColor: CLR.variable },
     { label: "Profit", data: T.map(function(t){ return has(t) ? t.company.profit : null; }), borderColor: CLR.profit, backgroundColor: CLR.profit }
   ];
   CHARTS.trend = new Chart(document.getElementById("chTrend"), { type: "line", data: { labels: tl, datasets: sets },
@@ -1902,16 +1947,20 @@ function toggleHq(b, on) {
   if (on) hq.push(b);
   api("POST","/api/pnl/settings",{hqBranches:hq}).then(function(){ toast("🏢 Saved"); loadDash(); });
 }
-function renderCostTypes() {
+// Fixed / variable per category — lives in Stats, next to the category list
+function loadCostTypes() {
+  api("GET","/api/pnl/settings").then(function(st){ renderCostTypes(st.costTypes || {}); });
+}
+function renderCostTypes(types) {
   var opts = [["fixed","Fixed"],["variable","Variable"],["capex","Investment"],["unset","Not classified"]];
-  document.getElementById("costTypeRows").innerHTML = Object.keys(PNLSET.costTypes).map(function(c){
+  document.getElementById("costTypeRows").innerHTML = Object.keys(types).map(function(c){
     return '<div class="ct-row"><span>'+esc(c)+'</span><select onchange="setCostType(\''+esc(c).replace(/'/g,"\\'")+'\',this.value)">'+
-      opts.map(function(o){ return '<option value="'+o[0]+'"'+(PNLSET.costTypes[c]===o[0]?' selected':'')+'>'+o[1]+'</option>'; }).join("")+'</select></div>';
-  }).join("");
+      opts.map(function(o){ return '<option value="'+o[0]+'"'+(types[c]===o[0]?' selected':'')+'>'+o[1]+'</option>'; }).join("")+'</select></div>';
+  }).join("") || '<div class="small">No categories yet.</div>';
 }
 function setCostType(c, v) {
   var ct = {}; ct[c] = v;
-  api("POST","/api/pnl/settings",{costTypes:ct}).then(function(){ toast("🏷 "+c.split("/")[0]+" → "+v); loadDash(); });
+  api("POST","/api/pnl/settings",{costTypes:ct}).then(function(){ toast("🏷 "+c.split("/")[0]+" → "+v); loadCostTypes(); });
 }
 
 // ── Report ──
