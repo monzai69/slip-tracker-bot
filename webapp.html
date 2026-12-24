@@ -247,6 +247,8 @@ textarea{width:100%;padding:10px;border:1px solid var(--border);border-radius:10
     <div id="statsTableWrap" class="mt"></div>
     <div class="section-title mt">🏦 Check against bank statements</div>
     <div class="card" id="statsRecon"><div class="small">Loading…</div></div>
+    <div class="section-title mt">💰 Money in — sales system vs bank</div>
+    <div class="card" id="incomeBox"><div class="small">Loading…</div></div>
     <div class="section-title mt">🤖 Auto-categorize</div>
     <div class="card">
       <div class="small">AI assigns a category to every uncategorized transaction in the selected month (1 cheap text call, no images). You can correct any of them afterwards.</div>
@@ -1266,6 +1268,62 @@ function renderStatsRecon(d, by) {
   if (d.missingStatements.length) h += '<div class="small mt">⚠️ Statement missing: '+esc(d.missingStatements.join(", "))+'</div>';
   el.innerHTML = h;
 }
+// ── Money in: POS takings vs bank statements ──
+function loadIncome(y, m) {
+  var el = document.getElementById("incomeBox");
+  api("GET","/api/income-check?year="+y+"&month="+m).then(function(d){ el.innerHTML = renderIncome(d); });
+}
+function incomeDiff(v) { return Math.abs(v) < 1 ? '<span style="color:#1B8A4C">✅</span>' : '<b style="color:#C62828">'+(v>0?"+":"")+fmtB(v)+'</b>'; }
+function covNote(c) { return c==="full" ? "" : ' <span class="small" style="color:var(--orange)">'+(c==="partial"?"◐ statement covers part of the month":"❌ no statement")+'</span>'; }
+function renderIncome(d) {
+  if (!d.salesFile) return '<div class="small">No sales report for '+esc(d.ym)+' yet — upload the MediSense sales file first.</div>';
+  var h = '<div class="small">'+esc(d.ym)+' · from the sales report'+(d.salesFull?'':' (part of the month only)')+' and the bank statements. Accounts per channel are set in Report → 🏦 Accounts → where sales money goes.</div>';
+  // transfer
+  h += '<div class="rdy-title mt">🔁 Transfers</div>';
+  h += d.transfer.length ? d.transfer.map(function(t){
+    return '<div class="small" style="margin-top:4px"><b>'+esc(t.account)+'</b> ('+esc(t.branches.join(", "))+')'+covNote(t.coverage)+'<br>sales system '+fmtB(t.pos)+' · bank '+fmtB(t.bank)+' · difference '+incomeDiff(t.diff)+'</div>'+
+      (t.days.length ? '<details><summary class="small">'+t.days.length+' day(s) not equal</summary><table class="stats-table" style="font-size:12px"><tr><th>Day</th><th>System</th><th>Bank</th><th>Diff</th><th>Running</th></tr>'+
+        t.days.map(function(r){ return '<tr><td>'+esc(r.date.slice(5))+'</td><td class="num">'+fmtB(r.pos)+'</td><td class="num">'+fmtB(r.bank)+'</td><td class="num">'+incomeDiff(r.diff)+'</td><td class="num">'+fmtB(r.running)+'</td></tr>'; }).join("")+
+        '</table><div class="small">Running back to ฿0 the next day = a late transfer, fine. A running total that stays = money missing or recorded on the wrong channel/branch.</div></details>' : '');
+  }).join("") : '<div class="small">No transfer account set.</div>';
+  // card
+  h += '<div class="rdy-title mt">💳 Card — bank fee</div>';
+  h += d.card.length ? d.card.map(function(c){
+    return '<div class="small" style="margin-top:4px"><b>'+esc(c.account)+'</b> ('+esc(c.branches.join(", "))+')'+covNote(c.coverage)+'<br>sales system '+fmtB(c.pos)+' · bank paid '+fmtB(c.bank)+' (arrives '+c.lagDays+' day(s) later)<br>'+
+      'fee '+fmtB(c.fee)+' = <b style="font-size:15px;color:'+(c.odd?'#C62828':'#1B8A4C')+'">'+(c.feePct===null?"–":c.feePct.toFixed(2)+"%")+'</b>'+
+      (c.odd?' ⚠️ unusual — maybe card money went to another account, or a card sale was recorded as another channel':'')+
+      (c.feePct!==null && !c.odd && Math.abs(c.feePct-(c.setFeePct||0))>=0.05 ? ' <button class="btn btn-gray btn-sm" onclick="useCardFee(\''+esc(c.branches.join("|"))+'\','+c.feePct+')">Use '+c.feePct.toFixed(2)+'% for the balance estimate</button>' : '')+'</div>';
+  }).join("") : '<div class="small">No card account set.</div>';
+  // cash
+  h += '<div class="rdy-title mt">💵 Cash — front-desk drawer → deposit</div><div class="small">Petty cash is a separate box topped up from the drawer, so the drawer loses the top-ups (not the petty spending).<br>Drawer change = cash taken (sales system) + other income into the drawer − petty-cash top-ups − deposited to the bank.</div>';
+  h += d.cash.map(function(c){
+    var warn = c.daysSinceDeposit!==null && c.daysSinceDeposit>14 ? ' ⚠️ no deposit for '+c.daysSinceDeposit+' days' : (c.lastDeposit===null && c.posCash>0 ? ' ⚠️ no deposit this month' : '');
+    var x = '<div class="small" style="margin-top:6px"><b>'+esc(c.branch)+'</b> → '+esc(c.account||"no cash account set")+covNote(c.coverage)+'<br>'+
+      'taken '+fmtB(c.posCash)+(c.otherIn?' + other '+fmtB(c.otherIn):'')+' − top-ups '+fmtB(c.topups)+' − deposited '+fmtB(c.deposited)+' = <b>'+(c.movement>=0?'+':'')+fmtB(c.movement)+'</b> drawer change this month'+warn+
+      '<br><span style="color:var(--muted)">👛 petty cash: topped up '+fmtB(c.topups)+' · spent '+fmtB(c.pettySpent)+'</span></div>';
+    if (c.rounds.length) x += '<details><summary class="small">'+c.rounds.length+' deposit(s)</summary><table class="stats-table" style="font-size:12px"><tr><th>Deposit</th><th>Taken − top-ups since last</th><th>Deposited</th><th>Diff</th></tr>'+
+      c.rounds.map(function(r){ return '<tr><td>'+esc(r.date.slice(5))+'</td><td class="num">'+fmtB(r.expected)+'<div class="small">'+fmtB(r.collected)+' − '+fmtB(r.spent)+'</div></td><td class="num">'+fmtB(r.deposited)+'</td><td class="num">'+incomeDiff(r.diff)+'</td></tr>'; }).join("")+
+      '</table><div class="small">The first deposit of the month also holds cash from last month, so its difference is normal. The drawer keeps some change, so small differences are normal too.</div></details>';
+    var D = c.drawer;
+    if (!D) x += '<div class="small" style="color:var(--muted)">🧾 No cash-drawer report yet — when it is in the Drive folder, recorded deposits are checked against the bank here.</div>';
+    else {
+      x += '<div class="small" style="margin-top:4px">🧾 <b>Drawer report</b>: takings '+fmtB(D.sales)+' vs sales system '+fmtB(c.posCash)+' '+incomeDiff(D.salesDiff)+
+        (D.closing!==null?'<br>balance at month end '+fmtB(D.closing)+(D.expectedClosing!==null?' · expected '+fmtB(D.expectedClosing)+' '+incomeDiff(D.closingDiff||0):''):'')+'</div>';
+      if (D.recordedNotInBank.length) x += '<div class="small" style="color:#C62828">🚨 Recorded as deposited, but not in the bank statement: '+D.recordedNotInBank.map(function(r){ return esc(r.date.slice(5))+' '+fmtB(r.amount); }).join(", ")+'</div>';
+      if (D.bankNotRecorded.length) x += '<div class="small" style="color:var(--orange)">⚠️ Deposit in the bank, not recorded in the drawer: '+D.bankNotRecorded.map(function(r){ return esc(r.date.slice(5))+' '+fmtB(r.amount); }).join(", ")+'</div>';
+      if (!D.recordedNotInBank.length && !D.bankNotRecorded.length) x += '<div class="small" style="color:#1B8A4C">✅ Every recorded deposit is in the bank</div>';
+    }
+    return x;
+  }).join("");
+  return h;
+}
+function useCardFee(branches, pct) {
+  loadAccounts(function(){
+    if (!ACCTS.salesRouting) ACCTS.salesRouting = JSON.parse(JSON.stringify(ACCTS.salesRoutingResolved || {}));
+    branches.split("|").forEach(function(b){ ACCTS.salesRouting[b] = ACCTS.salesRouting[b] || {}; ACCTS.salesRouting[b].cardFeePct = pct; });
+    saveAccounts("💳 Card fee "+pct.toFixed(2)+"% saved").then(loadStats);
+  });
+}
 function loadStats() {
   var v = document.getElementById("statsMonth").value.split("-");
   var y = +v[0], m = +v[1];
@@ -1273,6 +1331,7 @@ function loadStats() {
   var by = document.getElementById("statsBy").value || "date";
   var q = by === "cost" ? "&by=cost" : "";
   loadCostTypes();
+  loadIncome(y, m);
   Promise.all([
     api("GET","/api/slips?year="+y+"&month="+m+q),
     api("GET","/api/slips?year="+py+"&month="+pm+q),
@@ -1694,6 +1753,7 @@ function showImportResults(list) {
   document.getElementById("stmtResults").innerHTML = list.map(function(r){
     var name = esc(r.file || r.name || "");
     if (r.ok && r.kind==="sales_xlsx") return "📊 "+name+" — sales "+esc(r.months.join(", "))+": "+r.bills+" bills · "+esc(r.summary);
+    if (r.ok && r.kind==="drawer_xlsx") return "🧾 "+name+" — cash drawer "+esc(r.branch)+" "+esc(r.period.from)+" → "+esc(r.period.to)+", "+r.entries+" items (balance checked)";
     if (r.ok && r.kind==="petty_xlsx") return "💵 "+name+" — petty cash "+esc(r.branch)+" "+esc(r.period.from)+" → "+esc(r.period.to)+", "+r.entries+" items (balance checked)";
     if (r.removed) return "🗑 "+name+" — "+esc(r.msg);
     if (r.ok && r.kind==="payroll_csv") return "👥 "+name+" — payroll "+esc(r.month)+": "+r.people+" people, "+fmtB(r.total)+(r.note?" ⚠️ "+esc(r.note):"")+" (split it in the 💹 P&L tab)";

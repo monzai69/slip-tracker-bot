@@ -1250,6 +1250,7 @@ function driveFolderId(link) { var m = /folders\/([\w-]{10,})/.exec(link || "") 
 function importMessage(r) {
   if (r.ok) {
     if (r.kind === "sales_xlsx") return "sales " + r.months.join(", ") + " · " + r.bills + " bills";
+    if (r.kind === "drawer_xlsx") return "cash drawer " + r.branch + " " + r.period.from + " → " + r.period.to + " · " + r.entries + " items";
     if (r.kind === "petty_xlsx") return "petty cash " + r.branch + " " + r.period.from + " → " + r.period.to + " · " + r.entries + " items";
     if (r.kind === "payroll_csv") return "payroll " + r.month + " · " + r.people + " people · " + baht(r.total) + (r.note ? " · ⚠️ " + r.note : "");
     return (r.cached ? "(already read) " : "") + r.account + " " + r.period.from + " → " + r.period.to + " · " + r.lines + " lines" + (r.kind === "pdf" ? " · read by AI, balance checked" : "");
@@ -1523,6 +1524,56 @@ function importPettyWb(wb, info) {
   savePetty(d);
   return { ok: true, kind: "petty_xlsx", branch: branch, period: { from: per.from, to: per.to }, entries: entries.length };
 }
+// ── Front-desk cash drawer report (เงินสดหน้าร้าน), same layout as the petty-cash export ──
+// Sheet "รายการ": A1 title with "เงินสดหน้าร้าน"; rows สาขา / ช่วงวันที่ (dd/mm/yyyy – dd/mm/yyyy) / ยอดยกมา / ยอดปิดช่วง;
+// a header row with ID, วันที่รายการ (or วันที่), ประเภท, เข้า, ออก, and optionally รายการ, รายละเอียด, ยอดคงเหลือ, สถานะ.
+const DRAWER_FILE = path.join(DATA_DIR, "drawer.json");
+function loadDrawer() { var d = loadJsonFile(DRAWER_FILE, null) || {}; if (!d.branches) d.branches = {}; return d; }
+function drawerKind(e) {
+  var t = (e.type || "") + " " + (e.category || "");
+  if (/กลับรายการ|ยกเลิก/.test(t)) return "reversal";
+  if (/ฝาก|deposit/i.test(t)) return "deposit";
+  if (/petty|เงินสดย่อย/i.test(t)) return "topup";
+  if (/ขาย|รายรับเงินสด|รับเงินสด|sale/i.test(t)) return "sale";
+  return e.in > 0 ? "other_in" : "other_out";
+}
+function importDrawerWb(wb, info) {
+  var ws = wb.getWorksheet("รายการ");
+  var head = {};
+  for (var i = 1; i <= 8; i++) { var v = rowVals(ws, i); if (v[0]) head[String(v[0]).trim()] = v[1]; }
+  var branch = String(head["สาขา"] || "").trim();
+  var pm = /(\d{2}\/\d{2}\/\d{4})\s*[–-]\s*(\d{2}\/\d{2}\/\d{4})/.exec(String(head["ช่วงวันที่"] || ""));
+  if (!branch || !pm) return { ok: false, error: "cash drawer: branch or date range not found at the top of the sheet" };
+  var hr = 0;
+  for (i = 1; i <= 14; i++) { var hv = rowVals(ws, i); if (hv.indexOf("ประเภท") !== -1 && (hv.indexOf("เข้า") !== -1 || hv.indexOf("ออก") !== -1)) { hr = i; break; } }
+  if (!hr) return { ok: false, error: "cash drawer: header row (ประเภท / เข้า / ออก) not found" };
+  var ix = headerIndex(rowVals(ws, hr));
+  var g = function(v, h) { return ix[h] === undefined ? null : v[ix[h]]; };
+  var entries = [], bal = xnum(head["ยอดยกมา"]), n = 0;
+  for (var r = hr + 1; r <= ws.rowCount; r++) {
+    var v = rowVals(ws, r);
+    var date = anyDateIso(g(v, "วันที่รายการ")) || anyDateIso(g(v, "วันที่"));
+    if (!date) continue;
+    n++;
+    var e = { id: String(g(v, "ID") || (date + "#" + n)), date: date, type: String(g(v, "ประเภท") || ""), category: String(g(v, "รายการ") || "").trim(),
+      detail: String(g(v, "รายละเอียด") || "").trim(), in: xnum(g(v, "เข้า")), out: xnum(g(v, "ออก")), status: String(g(v, "สถานะ") || "") };
+    e.kind = drawerKind(e);
+    bal = round2(bal + e.in - e.out);
+    var b = g(v, "ยอดคงเหลือ");
+    if (typeof b === "number" && Math.abs(bal - b) > 0.005) return { ok: false, error: "cash drawer " + branch + ": balance does not add up at " + e.date + " ID " + e.id + " (expected " + bal.toFixed(2) + ", file says " + b.toFixed(2) + ")" };
+    e.balance = bal;
+    entries.push(e);
+  }
+  var closing = typeof xv(head["ยอดปิดช่วง"]) === "number" ? xv(head["ยอดปิดช่วง"]) : null;
+  if (closing !== null && Math.abs(bal - closing) > 0.005) return { ok: false, error: "cash drawer " + branch + ": closing balance " + closing.toFixed(2) + " ≠ " + bal.toFixed(2) + " from the items" };
+  var d = loadDrawer();
+  var B = d.branches[branch] || (d.branches[branch] = { periods: [], entries: {} });
+  entries.forEach(function(e) { B.entries[e.id] = e; });
+  var per = { from: dmyToIso(pm[1]), to: dmyToIso(pm[2]), opening: xnum(head["ยอดยกมา"]), closing: bal, file: info.name || "", importedAt: new Date().toISOString() };
+  B.periods = B.periods.filter(function(p) { return !(p.from === per.from && p.to === per.to); }).concat([per]);
+  fs.writeFileSync(DRAWER_FILE, JSON.stringify(d));
+  return { ok: true, kind: "drawer_xlsx", branch: branch, period: { from: per.from, to: per.to }, entries: entries.length };
+}
 function pettyCoverage(raw, ym) {
   var B = loadPetty().branches[raw];
   if (!B) return "none";
@@ -1556,7 +1607,8 @@ async function importAny(buf, info) {
     if (wb.getWorksheet("รายการขาย")) return importSalesWb(wb, info);
     var pc = wb.getWorksheet("รายการ");
     if (pc && /petty cash/i.test(String(xv(pc.getCell("A1").value) || ""))) return importPettyWb(wb, info);
-    return { ok: false, skipped: true, error: "Excel file is not a sales or petty-cash report" };
+    if (pc && /เงินสดหน้าร้าน|ลิ้นชัก|เก๊ะ|cash drawer/i.test(String(xv(pc.getCell("A1").value) || ""))) return importDrawerWb(wb, info);
+    return { ok: false, skipped: true, error: "Excel file is not a sales, petty-cash or cash-drawer report" };
   }
   return importStatement(decodeText(buf), info);
 }
@@ -1621,6 +1673,138 @@ function salesRouting(reg) {
   });
   return out;
 }
+
+// ── Money-in check: POS takings vs what the bank statements show ──
+// transfer: POS transfer per day vs money received on the branch's transfer account
+// card: POS card vs merchant settlements a few days later → the bank's fee %
+// cash: POS cash + other income into the drawer − petty-cash top-ups (taken from the drawer) − cash deposited = change of cash in the drawer
+function inflowKind(l) {
+  var t = (l.type || "") + " " + (l.desc || "");
+  if (/ฝากเงินสด|cash ?dep|deposit by cash|cdm/i.test(t)) return "cash";
+  if (/บัตร|card|edc|merchant|settle|ขาย/i.test(t)) return "card";
+  if (/ฝาก/i.test(l.type || "")) return "cash";
+  return "transfer";
+}
+function addDays(d, n) { return new Date(Date.parse(d + "T00:00:00Z") + n * 86400000).toISOString().slice(0, 10); }
+function monthDays(ym) { var n = new Date(+ym.slice(0, 4), +ym.slice(5), 0).getDate(), out = []; for (var i = 1; i <= n; i++) out.push(ym + "-" + String(i).padStart(2, "0")); return out; }
+function incomeCheck(y, m) {
+  var ym = ymKey(y, m), reg = loadAccounts(), pnl = loadPnl(), st = loadStatements(), routing = salesRouting(reg);
+  var days = monthDays(ym), first = days[0], last = days[days.length - 1];
+  var prev = prevMonthOf(y, m), S = salesByBranch(ym, reg, pnl), Sp = salesByBranch(ymKey(prev.y, prev.m), reg, pnl);
+  var byKey = {};
+  reg.accounts.forEach(function(a) { byKey[acctKeyOf(a)] = a; });
+  var inflows = function(a, from, to) {
+    return st.lines.filter(function(l) { return a && a.full && l.account === a.full && l.bank === a.bank && l.in > 0 && l.date >= from && l.date <= to && !counterpartyAccount(reg, l); })
+      .map(function(l) { return { id: l.id, date: l.date, time: l.time || "", amount: l.in, kind: inflowKind(l), type: l.type || "", desc: l.desc || "" }; });
+  };
+  var covered = function(a, from, to) { return !!(a && a.full) && lineCovered(st, a.full, from) && lineCovered(st, a.full, to); };
+  var posDay = function(b, ch, d) { var src = d.slice(0, 7) === ym ? S : Sp, B = src.data[b]; return B && B.byDay && B.byDay[d] ? B.byDay[d][ch] || 0 : 0; };
+  var out = { ym: ym, salesFile: S.file, salesFull: S.fullMonth, transfer: [], card: [], cash: [] };
+  // group branches by the account each channel lands in
+  var groups = function(ch) {
+    var g = {};
+    reg.branches.forEach(function(b) { var k = routing[b] && routing[b][ch]; if (k && S.data[b]) (g[k] = g[k] || []).push(b); });
+    return Object.keys(g).map(function(k) { return { key: k, acct: byKey[k], branches: g[k] }; });
+  };
+  // transfer: same day (a late-evening transfer can show the next day)
+  groups("transfer").forEach(function(G) {
+    var lines = inflows(G.acct, first, last).filter(function(l) { return l.kind === "transfer"; });
+    var rows = days.map(function(d) {
+      var pos = round2(G.branches.reduce(function(s, b) { return s + posDay(b, "transfer", d); }, 0));
+      var bank = round2(lines.filter(function(l) { return l.date === d; }).reduce(function(s, l) { return s + l.amount; }, 0));
+      return { date: d, pos: pos, bank: bank, diff: round2(bank - pos) };
+    });
+    var run = 0;
+    rows.forEach(function(r) { run = round2(run + r.diff); r.running = run; });
+    var pos = round2(rows.reduce(function(s, r) { return s + r.pos; }, 0)), bank = round2(rows.reduce(function(s, r) { return s + r.bank; }, 0));
+    out.transfer.push({ account: acctLabelOf(G.acct), branches: G.branches, coverage: G.acct && G.acct.full ? statementCoverage(st, G.acct.full, ym) : "none",
+      pos: pos, bank: bank, diff: round2(bank - pos), days: rows.filter(function(r) { return Math.abs(r.diff) >= 1; }) });
+  });
+  // card: settlements arrive 0-3 days later; pick the delay that lines up best day by day
+  groups("card").forEach(function(G) {
+    var lines = inflows(G.acct, first, addDays(last, 5)).filter(function(l) { return l.kind === "card"; });
+    var posOf = function(d) { return G.branches.reduce(function(s, b) { return s + posDay(b, "card", d); }, 0); };
+    var bankOn = function(d) { return lines.filter(function(l) { return l.date === d; }).reduce(function(s, l) { return s + l.amount; }, 0); };
+    var pos = round2(days.reduce(function(s, d) { return s + posOf(d); }, 0)), best = null;
+    for (var lag = 0; lag <= 3; lag++) {
+      var bank = round2(days.reduce(function(s, d) { return s + bankOn(addDays(d, lag)); }, 0));
+      var fee = pos > 0 ? 1 - bank / pos : null;
+      var err = days.reduce(function(s, d) { return s + Math.abs(bankOn(addDays(d, lag)) - posOf(d) * (1 - (fee || 0))); }, 0);
+      if (!best || err < best.err) best = { lag: lag, bank: bank, fee: fee, err: err };
+    }
+    var cov = covered(G.acct, addDays(first, best.lag), addDays(last, best.lag));
+    var feePct = best.fee === null ? null : Math.round(best.fee * 10000) / 100;
+    out.card.push({ account: acctLabelOf(G.acct), branches: G.branches, coverage: cov ? "full" : (G.acct && G.acct.full ? statementCoverage(st, G.acct.full, ym) : "none"),
+      pos: pos, bank: best.bank, lagDays: best.lag, feePct: feePct, fee: round2(pos - best.bank), setFeePct: G.branches.map(function(b) { return Number(routing[b].cardFeePct) || 0; })[0],
+      odd: feePct !== null && (feePct < 0 || feePct > 4) });
+  });
+  // cash: front-desk drawer per branch. Petty cash is a separate box topped up FROM the drawer,
+  // so the drawer loses the top-ups ("เติมเงิน (หักเงินสดหน้าร้าน)"), not the petty spending.
+  var P = loadPetty(), DR = loadDrawer(), okStatus = function(e) { return !e.status || /สำเร็จ|อนุมัติ/.test(e.status); };
+  reg.branches.forEach(function(b) {
+    var k = routing[b] && routing[b].cash, a = k && byKey[k];
+    if (!S.data[b]) return;
+    var topup = {}, other = {}, spent = 0;
+    Object.keys(P.branches).forEach(function(raw) {
+      if (mapPosBranch(raw, reg, pnl) !== b) return;
+      Object.values(P.branches[raw].entries).forEach(function(e) {
+        if (!e.date || e.date < first || e.date > last || e.status !== "สำเร็จ") return;
+        if (/เติม/.test(e.type) && e.in > 0) topup[e.date] = (topup[e.date] || 0) + e.in;
+        if (/รายจ่าย/.test(e.type) && e.out > 0) spent += e.out;
+        if (e.other > 0) other[e.date] = (other[e.date] || 0) + e.other;
+      });
+    });
+    var sumObj = function(o) { return round2(Object.values(o).reduce(function(x, v) { return x + v; }, 0)); };
+    var deps = inflows(a, first, addDays(last, 5)).filter(function(l) { return l.kind === "cash"; });
+    var monthDeps = deps.filter(function(l) { return l.date <= last; });
+    var hand = 0, sinceIn = 0, sinceOut = 0, lastDep = null, rounds = [];
+    days.forEach(function(d) {
+      // a deposit on day d holds cash taken up to the day before
+      monthDeps.filter(function(l) { return l.date === d; }).forEach(function(l) {
+        rounds.push({ date: d, deposited: l.amount, collected: round2(sinceIn), spent: round2(sinceOut), expected: round2(sinceIn - sinceOut), diff: round2(l.amount - (sinceIn - sinceOut)) });
+        hand = round2(hand - l.amount); sinceIn = 0; sinceOut = 0; lastDep = d;
+      });
+      var cin = posDay(b, "cash", d) + (other[d] || 0), cout = topup[d] || 0;
+      hand = round2(hand + cin - cout); sinceIn += cin; sinceOut += cout;
+    });
+    var posCash = round2(days.reduce(function(x, d) { return x + posDay(b, "cash", d); }, 0));
+    var row = { branch: b, account: a ? acctLabelOf(a) : null, coverage: a && a.full ? statementCoverage(st, a.full, ym) : "none",
+      posCash: posCash, otherIn: sumObj(other), topups: sumObj(topup), deposited: round2(monthDeps.reduce(function(x, l) { return x + l.amount; }, 0)),
+      pettySpent: round2(spent), lastDeposit: lastDep,
+      daysSinceDeposit: lastDep ? Math.round((Date.parse(last) - Date.parse(lastDep)) / 86400000) : null, rounds: rounds, drawer: null };
+    row.movement = round2(row.posCash + row.otherIn - row.topups - row.deposited);
+    // drawer report (when MediSense exports it): recorded deposits vs the bank, drawer takings vs the sales report, balance
+    var raws = Object.keys(DR.branches).filter(function(raw) { return mapPosBranch(raw, reg, pnl) === b; });
+    if (raws.length) {
+      var ents = [].concat.apply([], raws.map(function(raw) { return Object.values(DR.branches[raw].entries); }))
+        .filter(okStatus).sort(function(x, y) { return x.date.localeCompare(y.date); });
+      var inMonth = ents.filter(function(e) { return e.date >= first && e.date <= last; });
+      if (inMonth.length) {
+        var before = ents.filter(function(e) { return e.date < first; }), upto = ents.filter(function(e) { return e.date <= last; });
+        var startPer = [].concat.apply([], raws.map(function(raw) { return DR.branches[raw].periods; })).filter(function(p) { return p.from <= first && p.to >= first; })[0];
+        var opening = before.length ? before[before.length - 1].balance : (startPer ? startPer.opening : null), closing = upto.length ? upto[upto.length - 1].balance : null;
+        var sumK = function(kind, f) { return round2(inMonth.filter(function(e) { return e.kind === kind; }).reduce(function(x, e) { return x + (e[f] || 0); }, 0)); };
+        var used = {}, recDeps = inMonth.filter(function(e) { return e.kind === "deposit"; }).map(function(e) {
+          var hit = deps.find(function(l) { return !used[l.id] && Math.abs(l.amount - e.out) < 0.01 && l.date >= e.date && l.date <= addDays(e.date, 5); });
+          if (hit) used[hit.id] = true;
+          return { date: e.date, amount: e.out, detail: e.detail || e.category, bankDate: hit ? hit.date : null };
+        });
+        row.drawer = { opening: opening, closing: closing, sales: sumK("sale", "in"), topups: sumK("topup", "out"), deposits: sumK("deposit", "out"),
+          salesDiff: round2(sumK("sale", "in") - posCash),
+          recordedNotInBank: recDeps.filter(function(x) { return !x.bankDate; }),
+          bankNotRecorded: monthDeps.filter(function(l) { return !used[l.id]; }).map(function(l) { return { date: l.date, amount: l.amount }; }),
+          expectedClosing: opening === null ? null : round2(opening + row.posCash + row.otherIn - row.topups - row.deposited) };
+        if (row.drawer.expectedClosing !== null && closing !== null) row.drawer.closingDiff = round2(closing - row.drawer.expectedClosing);
+      }
+    }
+    out.cash.push(row);
+  });
+  return out;
+}
+app.get("/api/income-check", auth, function(req, res) {
+  var pm = prevMonthOf(bkkNow().y, bkkNow().m);
+  res.json(incomeCheck(parseInt(req.query.year) || pm.y, parseInt(req.query.month) || pm.m));
+});
 
 // ── Rough account balances: last statement closing − slips paid out since (+ our own transfers in) ──
 // Money coming in after the statement (sales, deposits) is not known until the next statement, so this runs low.
@@ -3601,5 +3785,5 @@ if (require.main === module) {
   });
 }
 // exported for offline test scripts only
-module.exports = { statsRecon: statsRecon, app: app, client: client, classify: classify, loadAccounts: loadAccounts, checkMonth: checkMonth, monthTotals: monthTotals, makeReport: makeReport, scheduleTick: scheduleTick, linkSuggestions: linkSuggestions, nameMatchesAlias: nameMatchesAlias, readinessText: readinessText, reportReadyText: reportReadyText, suggestYearFix: suggestYearFix, suspectDates: suspectDates, duplicateOf: duplicateOf, similarToAccount: similarToAccount, correctedName: correctedName, pnlMonth: pnlMonth, loadPnl: loadPnl,
+module.exports = { incomeCheck: incomeCheck, statsRecon: statsRecon, app: app, client: client, classify: classify, loadAccounts: loadAccounts, checkMonth: checkMonth, monthTotals: monthTotals, makeReport: makeReport, scheduleTick: scheduleTick, linkSuggestions: linkSuggestions, nameMatchesAlias: nameMatchesAlias, readinessText: readinessText, reportReadyText: reportReadyText, suggestYearFix: suggestYearFix, suspectDates: suspectDates, duplicateOf: duplicateOf, similarToAccount: similarToAccount, correctedName: correctedName, pnlMonth: pnlMonth, loadPnl: loadPnl,
   importStatement: importStatement, importAny: importAny, parseDailyReport: parseDailyReport, monthFromPath: monthFromPath, isBeforeReadFrom: isBeforeReadFrom, missingDailyDates: missingDailyDates, salesRouting: salesRouting, balanceEstimate: balanceEstimate, balanceText: balanceText, pnlReadiness: pnlReadiness, overviewText: overviewText, reconMonth: reconMonth, payrollPlan: payrollPlan, applyPayroll: applyPayroll, driveSync: driveSync, parseCounterparty: parseCounterparty, loadStatements: loadStatements };
