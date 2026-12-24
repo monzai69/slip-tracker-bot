@@ -107,13 +107,71 @@ function saveCategories(list) { fs.writeFileSync(CATS_FILE, JSON.stringify(list,
 
 // ── Category learning: vendor memory + examples from past corrections ──
 function vendorKey(name) { return String(name || "").trim().toLowerCase().replace(/\s+/g, " "); }
-function vendorCategoryMap() {
-  var map = {};
-  loadPayments().forEach(function(p) {
-    if (p.category && p.recipient_name) map[vendorKey(p.recipient_name)] = p.category; // later entries (newer) win
+// category_source: "rule" (keyword in purpose) / "vendor" (recipient memory) / "ai" — or "manual" once a person picked or confirmed it
+var AUTO_CAT_SOURCES = ["rule", "vendor", "ai"];
+// how often each recipient went to each category — learnt only from choices not made by the auto-pickers
+function vendorCategoryStats(list, skipId) {
+  var st = {};
+  (list || loadPayments()).forEach(function(p) {
+    if (!p.category || !p.recipient_name || p.id === skipId) return;
+    if (AUTO_CAT_SOURCES.indexOf(p.category_source) !== -1 && !p.cat_ok) return;
+    var k = vendorKey(p.recipient_name), o = st[k] || (st[k] = {});
+    o[p.category] = (o[p.category] || 0) + 1;
   });
+  return st;
+}
+function topCategory(o) {
+  var n = 0, best = null;
+  Object.keys(o || {}).forEach(function(c) { n += o[c]; if (!best || o[c] > o[best]) best = c; });
+  return best ? { category: best, count: o[best], total: n, share: o[best] / n } : null;
+}
+// recipient → category, only when the past choices clearly agree (a recipient used for several kinds of payment is left to the rules / AI)
+function vendorCategoryMap(list) {
+  var st = vendorCategoryStats(list), map = {};
+  Object.keys(st).forEach(function(k) { var t = topCategory(st[k]); if (t && t.share >= 0.75) map[k] = t.category; });
   return map;
 }
+// keyword rules on purpose / recipient (settings.catRules), first match wins; beats the recipient memory
+function catRules() {
+  var s = loadSettings();
+  if (Array.isArray(s.catRules)) return s.catRules;
+  var cats = loadCategories(), find = function(pre) { return cats.find(function(c) { return c.split("/")[0].trim() === pre; }) || null; };
+  var doc = find("หมอ"), med = find("ยา");
+  return [["df", doc], ["all skin", med], ["juve", med], ["botox", med]].filter(function(r) { return r[1]; }).map(function(r) { return { match: r[0], category: r[1] }; });
+}
+function ruleRe(match) {
+  var m = String(match || "").trim().toLowerCase();
+  if (!m) return null;
+  var esc = m.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s*");
+  // latin words: whole word at the start ("df" not in "pdf"), Thai: anywhere
+  return /^[a-z0-9 ]+$/.test(m) ? new RegExp("(^|[^a-z0-9])" + esc, "i") : new RegExp(esc, "i");
+}
+function ruleCategory(p, rules) {
+  var t = String(p.purpose || "") + " | " + String(p.recipient_name || ""), cats = loadCategories();
+  var hit = (rules || catRules()).find(function(r) { var re = ruleRe(r.match); return re && re.test(t) && cats.indexOf(r.category) !== -1; });
+  return hit ? { category: hit.category, match: hit.match } : null;
+}
+// automatic pick for a new record: keyword rule → recipient memory → (the AI guess already in rec.category)
+function autoCategory(rec) {
+  var r = ruleCategory(rec);
+  if (r) { rec.category = r.category; rec.category_source = "rule"; return; }
+  var vm = rec.recipient_name ? vendorCategoryMap()[vendorKey(rec.recipient_name)] : null;
+  if (vm) { rec.category = vm; rec.category_source = "vendor"; return; }
+  if (rec.category) rec.category_source = "ai";
+}
+// a category that looks wrong: the purpose says otherwise, or the recipient usually goes elsewhere
+function catFlag(p, ctx) {
+  if (!p.category || p.cat_ok) return null;
+  var r = ruleCategory(p, ctx.rules);
+  if (r && r.category !== p.category) return { suggest: r.category, why: "purpose has \"" + r.match + "\"" };
+  if (!p.recipient_name) return null;
+  var o = Object.assign({}, ctx.stats[vendorKey(p.recipient_name)] || {});
+  if (p.category_source !== "rule" && p.category_source !== "vendor" && p.category_source !== "ai" && o[p.category]) o[p.category]--; // not counting itself
+  var t = topCategory(o);
+  if (t && t.category !== p.category && t.count >= 2 && t.share >= 0.6) return { suggest: t.category, why: "this recipient is usually " + t.category.split("/")[0] + " (" + t.count + " of " + t.total + ")" };
+  return null;
+}
+function catFlagCtx(list) { return { rules: catRules(), stats: vendorCategoryStats(list) }; }
 // withNames=false for the image reader: it once copied a past recipient onto a slip that never showed that name
 function categoryExamples(limit, withNames) {
   var ex = [];
@@ -445,11 +503,7 @@ function createSlipRecord(buf, data, source, lineMsgId) {
       data.recipient_name = cn;
     }
   }
-  if (data && data.recipient_name) {
-    var vmNew = vendorCategoryMap();
-    var vk = vendorKey(data.recipient_name);
-    if (vmNew[vk]) data.category = vmNew[vk]; // your past choice beats the AI guess
-  }
+  if (data) autoCategory(data); // keyword rule → your past choice for this recipient → the AI guess
   var fname = "slip_" + Date.now() + ".jpg";
   fs.writeFileSync(path.join(SLIPS_DIR, fname), buf);
   var list = loadPayments();
@@ -1250,6 +1304,7 @@ function driveFolderId(link) { var m = /folders\/([\w-]{10,})/.exec(link || "") 
 function importMessage(r) {
   if (r.ok) {
     if (r.kind === "sales_xlsx") return "sales " + r.months.join(", ") + " · " + r.bills + " bills";
+    if (r.kind === "medisense_cash") return "MediSense cash " + r.period.from + " → " + r.period.to + " · " + Object.keys(r.branches).map(function(b) { return b + " " + r.branches[b].drawer + "+" + r.branches[b].petty + " items"; }).join(", ");
     if (r.kind === "drawer_xlsx") return "cash drawer " + r.branch + " " + r.period.from + " → " + r.period.to + " · " + r.entries + " items";
     if (r.kind === "petty_xlsx") return "petty cash " + r.branch + " " + r.period.from + " → " + r.period.to + " · " + r.entries + " items";
     if (r.kind === "payroll_csv") return "payroll " + r.month + " · " + r.people + " people · " + baht(r.total) + (r.note ? " · ⚠️ " + r.note : "");
@@ -1517,6 +1572,7 @@ function importPettyWb(wb, info) {
   var closing = typeof xv(head["ยอดปิดช่วง"]) === "number" ? xv(head["ยอดปิดช่วง"]) : null;
   if (closing !== null && Math.abs(bal - closing) > 0.005) return { ok: false, error: "petty cash " + branch + ": closing balance " + closing.toFixed(2) + " ≠ " + bal.toFixed(2) + " from the items" };
   var d = loadPetty();
+  dropRange(d, mapPosBranch(branch, loadAccounts(), loadPnl()) || branch, dmyToIso(pm[1]), dmyToIso(pm[2]), loadAccounts(), loadPnl(), true);
   var B = d.branches[branch] || (d.branches[branch] = { periods: [], entries: {} });
   entries.forEach(function(e) { B.entries[e.id] = e; }); // exports overlap (60-day window) → the ID keeps one copy
   var per = { from: dmyToIso(pm[1]), to: dmyToIso(pm[2]), file: info.name || "", importedAt: new Date().toISOString() };
@@ -1567,12 +1623,91 @@ function importDrawerWb(wb, info) {
   var closing = typeof xv(head["ยอดปิดช่วง"]) === "number" ? xv(head["ยอดปิดช่วง"]) : null;
   if (closing !== null && Math.abs(bal - closing) > 0.005) return { ok: false, error: "cash drawer " + branch + ": closing balance " + closing.toFixed(2) + " ≠ " + bal.toFixed(2) + " from the items" };
   var d = loadDrawer();
+  dropRange(d, mapPosBranch(branch, loadAccounts(), loadPnl()) || branch, dmyToIso(pm[1]), dmyToIso(pm[2]), loadAccounts(), loadPnl(), true);
   var B = d.branches[branch] || (d.branches[branch] = { periods: [], entries: {} });
   entries.forEach(function(e) { B.entries[e.id] = e; });
   var per = { from: dmyToIso(pm[1]), to: dmyToIso(pm[2]), opening: xnum(head["ยอดยกมา"]), closing: bal, file: info.name || "", importedAt: new Date().toISOString() };
   B.periods = B.periods.filter(function(p) { return !(p.from === per.from && p.to === per.to); }).concat([per]);
   fs.writeFileSync(DRAWER_FILE, JSON.stringify(d));
   return { ok: true, kind: "drawer_xlsx", branch: branch, period: { from: per.from, to: per.to }, entries: entries.length };
+}
+// ── MediSense cash movements (made by tools/medisense-cash-xlsx.js from the MediSense AI tool get_cash_movements) ──
+// One file covers every branch for a period: the drawer (daily takings, deposits, top-ups) goes to drawer.json and the
+// petty-cash items to petty.json. Whatever was stored for that branch and period before is replaced, so nothing is counted twice.
+var MS_STATUS = { completed: "สำเร็จ", cancelled: "ยกเลิก", reverse: "กลับรายการ" };
+function sheetRows(ws) {
+  if (!ws) return [];
+  var ix = headerIndex(rowVals(ws, 1)), out = [];
+  for (var r = 2; r <= ws.rowCount; r++) {
+    var v = rowVals(ws, r), o = {}, any = false;
+    Object.keys(ix).forEach(function(h) { o[h] = v[ix[h]]; if (v[ix[h]] !== null && v[ix[h]] !== undefined && v[ix[h]] !== "") any = true; });
+    if (any) out.push(o);
+  }
+  return out;
+}
+function dropRange(store, b, from, to, reg, pnl, onlyMs) {
+  Object.keys(store.branches).forEach(function(raw) {
+    if ((mapPosBranch(raw, reg, pnl) || raw) !== b) return;
+    var E = store.branches[raw].entries;
+    Object.keys(E).forEach(function(id) { if (E[id].date >= from && E[id].date <= to && (!onlyMs || id.indexOf("ms-") === 0)) delete E[id]; });
+  });
+}
+function importMsCashWb(wb, info) {
+  var sum = wb.getWorksheet("สรุป");
+  var per = rowVals(sum, 2), from = anyDateIso(per[1]), to = anyDateIso(per[2]);
+  if (!from || !to) return { ok: false, error: "MediSense cash: period not found (สรุป row 2)" };
+  var hr = 0;
+  for (var i = 3; i <= 8; i++) if (rowVals(sum, i)[0] === "สาขา") { hr = i; break; }
+  if (!hr) return { ok: false, error: "MediSense cash: branch table not found" };
+  var ix = headerIndex(rowVals(sum, hr)), heads = [];
+  for (var r = hr + 1; r <= sum.rowCount; r++) { var v = rowVals(sum, r); if (v[0]) heads.push({ name: String(v[0]).trim(), opening: xnum(v[ix["ลิ้นชัก ยอดยกมา"]]), closing: xnum(v[ix["ลิ้นชัก ยอดปิด"]]), ok: v[ix["ยอดต่อกัน"]] === "ok" }); }
+  if (!heads.length) return { ok: false, error: "MediSense cash: no branch rows" };
+  var days = sheetRows(wb.getWorksheet("รายวัน")), drw = sheetRows(wb.getWorksheet("ลิ้นชัก")), pcs = sheetRows(wb.getWorksheet("เงินสดย่อย"));
+  var reg = loadAccounts(), pnl = loadPnl(), D = loadDrawer(), P = loadPetty(), now = new Date().toISOString(), counts = {};
+  var dateOf = function(x) { return anyDateIso(x["วันที่บันทึก"]) || anyDateIso(x["เวลา"]); };
+  heads.forEach(function(h) {
+    var b = mapPosBranch(h.name, reg, pnl) || h.name;
+    dropRange(D, b, from, to, reg, pnl, false);
+    dropRange(P, b, from, to, reg, pnl, false);
+    var DB = D.branches[h.name] || (D.branches[h.name] = { periods: [], entries: {} }), PB = P.branches[h.name] || (P.branches[h.name] = { periods: [], entries: {} });
+    // every drawer entry carries the closing balance of its day, so "balance before / after a date" works whatever the order within the day
+    var close = {}, n = 0;
+    days.filter(function(x) { return String(x["สาขา"]).trim() === h.name; }).forEach(function(x) {
+      var d = anyDateIso(x["วันที่"]);
+      if (!d) return;
+      close[d] = xnum(x["ลิ้นชักคงเหลือ"]);
+      var got = xnum(x["รับเงินสด"]), rev = -xnum(x["ยกเลิก/คืน"]);
+      if (got || rev) { DB.entries["ms-" + d + "-sale"] = { id: "ms-" + d + "-sale", date: d, type: "รับเงินสด (MediSense รวมทั้งวัน)", category: "", detail: "", in: got, out: rev, status: "สำเร็จ", kind: "sale", balance: close[d] }; n++; }
+    });
+    var KIND = { bank_deposits: "deposit", moved_to_petty_cash: "topup", other_income: "other_in" };
+    drw.filter(function(x) { return String(x["สาขา"]).trim() === h.name; }).forEach(function(x, k) {
+      if (x["สถานะ"] !== "completed") return; // a cancelled item and its "reverse" row cancel out
+      var d = dateOf(x), amt = xnum(x["จำนวน"]), kind = KIND[x["kind"]] || (amt > 0 ? "other_in" : "other_out");
+      if (!d) return;
+      var id = "ms-" + String(x["เวลา"] || d).replace(/\D/g, "") + "-" + k;
+      DB.entries[id] = { id: id, date: d, type: String(x["kind"] || ""), category: "", detail: String(x["หมายเหตุ"] || ""), in: amt > 0 ? amt : 0, out: amt < 0 ? -amt : 0,
+        status: "สำเร็จ", kind: kind, balance: close[d] !== undefined ? close[d] : xnum(x["คงเหลือ"]) };
+      n++;
+      // other income goes into the drawer; the petty-cash export lists it too (column รายรับอื่น) — keep that shape for the cash check
+      if (kind === "other_in") PB.entries[id] = { id: id, date: d, type: "รายรับอื่น (เข้าลิ้นชัก)", category: "", detail: String(x["หมายเหตุ"] || ""), in: 0, out: 0, other: amt, status: "สำเร็จ" };
+    });
+    var PT = { expenses: "รายจ่าย", refill_from_drawer: "เติมเงิน (หักเงินสดหน้าร้าน)", refill_by_transfer: "เติมเงิน (โอน)" }, pn = 0;
+    pcs.filter(function(x) { return String(x["สาขา"]).trim() === h.name; }).forEach(function(x, k) {
+      var d = dateOf(x), amt = xnum(x["จำนวน"]);
+      if (!d) return;
+      var id = "ms-p-" + String(x["เวลา"] || d).replace(/\D/g, "") + "-" + k;
+      PB.entries[id] = { id: id, date: d, type: PT[x["kind"]] || String(x["kind"] || ""), category: String(x["รายการ"] || "").trim(), detail: String(x["หมายเหตุ"] || ""),
+        in: amt > 0 ? amt : 0, out: amt < 0 ? -amt : 0, other: 0, status: MS_STATUS[x["สถานะ"]] || String(x["สถานะ"] || "") };
+      pn++;
+    });
+    var p0 = { from: from, to: to, file: info.name || "", importedAt: now, source: "medisense" };
+    DB.periods = DB.periods.filter(function(p) { return !(p.from === from && p.to === to); }).concat([Object.assign({ opening: h.opening, closing: h.closing, checksOk: h.ok }, p0)]);
+    PB.periods = PB.periods.filter(function(p) { return !(p.from === from && p.to === to); }).concat([p0]);
+    counts[h.name] = { drawer: n, petty: pn };
+  });
+  fs.writeFileSync(DRAWER_FILE, JSON.stringify(D));
+  savePetty(P);
+  return { ok: true, kind: "medisense_cash", period: { from: from, to: to }, branches: counts };
 }
 function pettyCoverage(raw, ym) {
   var B = loadPetty().branches[raw];
@@ -1586,12 +1721,14 @@ function pettyCoverage(raw, ym) {
   return ps.some(function(p) { return p.from <= last && p.to >= first; }) ? "partial" : "none";
 }
 // petty-cash spending of one month for P&L: [{branch, category (ours), pettyCategory, amount}]
+var PETTY_SKIP = "-", REFUND_RE = /คืนเงิน|คืนมัดจำ|refund/i;
 function pettyCosts(ym, reg, pnl) {
   var out = [], d = loadPetty(), map = pnl.pettyCatMap || {};
   Object.keys(d.branches).forEach(function(raw) {
     var b = mapPosBranch(raw, reg, pnl);
     Object.values(d.branches[raw].entries).forEach(function(e) {
       if (e.status !== "สำเร็จ" || !(e.out > 0) || !e.date || e.date.slice(0, 7) !== ym || !/รายจ่าย/.test(e.type)) return;
+      if (map[e.category] === PETTY_SKIP) return; // owner marked this petty item as not a cost (refund to a customer)
       out.push({ branch: b, rawBranch: raw, pettyCategory: e.category || "อื่นๆ", category: map[e.category] || PETTY_CAT, amount: e.out });
     });
   });
@@ -1605,6 +1742,8 @@ async function importAny(buf, info) {
     var wb = new ExcelJS.Workbook();
     try { await wb.xlsx.load(buf); } catch (e) { return { ok: false, error: "cannot open Excel file: " + e.message }; }
     if (wb.getWorksheet("รายการขาย")) return importSalesWb(wb, info);
+    var ms = wb.getWorksheet("สรุป");
+    if (ms && /medisense/i.test(String(xv(ms.getCell("A1").value) || "")) && /เงินสด/.test(String(xv(ms.getCell("A1").value) || ""))) return importMsCashWb(wb, info);
     var pc = wb.getWorksheet("รายการ");
     if (pc && /petty cash/i.test(String(xv(pc.getCell("A1").value) || ""))) return importPettyWb(wb, info);
     if (pc && /เงินสดหน้าร้าน|ลิ้นชัก|เก๊ะ|cash drawer/i.test(String(xv(pc.getCell("A1").value) || ""))) return importDrawerWb(wb, info);
@@ -1678,7 +1817,21 @@ function salesRouting(reg) {
 // transfer: POS transfer per day vs money received on the branch's transfer account
 // card: POS card vs merchant settlements a few days later → the bank's fee %
 // cash: POS cash + other income into the drawer − petty-cash top-ups (taken from the drawer) − cash deposited = change of cash in the drawer
-function inflowKind(l) {
+// owner's labels for statement money-in lines (settings.inflowRules = [{bank, type, desc, kind}]): desc "" = every line of that type
+function descKey(d) { return String(d || "").toLowerCase().replace(/[0-9x*#:\/.,()\-]+/g, " ").replace(/\s+/g, " ").trim().split(" ").slice(0, 3).join(" "); }
+function typeKey(t) { return String(t || "").replace(/\s+/g, " ").trim(); }
+function inflowRule(l, rules) {
+  var t = typeKey(l.type), dk = descKey(l.desc), best = null;
+  (rules || []).forEach(function(r) {
+    if (r.bank !== l.bank || r.type !== t) return;
+    if (r.desc && dk.indexOf(r.desc) !== 0) return;
+    if (!best || (r.desc || "").length > (best.desc || "").length) best = r;
+  });
+  return best;
+}
+function inflowKind(l, rules) {
+  var r = inflowRule(l, rules);
+  if (r) return r.kind;
   var t = (l.type || "") + " " + (l.desc || "");
   if (/ฝากเงินสด|cash ?dep|deposit by cash|cdm/i.test(t)) return "cash";
   if (/บัตร|card|edc|merchant|settle|ขาย/i.test(t)) return "card";
@@ -1688,14 +1841,15 @@ function inflowKind(l) {
 function addDays(d, n) { return new Date(Date.parse(d + "T00:00:00Z") + n * 86400000).toISOString().slice(0, 10); }
 function monthDays(ym) { var n = new Date(+ym.slice(0, 4), +ym.slice(5), 0).getDate(), out = []; for (var i = 1; i <= n; i++) out.push(ym + "-" + String(i).padStart(2, "0")); return out; }
 function incomeCheck(y, m) {
-  var ym = ymKey(y, m), reg = loadAccounts(), pnl = loadPnl(), st = loadStatements(), routing = salesRouting(reg);
+  var ym = ymKey(y, m), reg = loadAccounts(), pnl = loadPnl(), st = loadStatements(), routing = salesRouting(reg), rules = loadSettings().inflowRules || [];
   var days = monthDays(ym), first = days[0], last = days[days.length - 1];
   var prev = prevMonthOf(y, m), S = salesByBranch(ym, reg, pnl), Sp = salesByBranch(ymKey(prev.y, prev.m), reg, pnl);
   var byKey = {};
   reg.accounts.forEach(function(a) { byKey[acctKeyOf(a)] = a; });
   var inflows = function(a, from, to) {
     return st.lines.filter(function(l) { return a && a.full && l.account === a.full && l.bank === a.bank && l.in > 0 && l.date >= from && l.date <= to && !counterpartyAccount(reg, l); })
-      .map(function(l) { return { id: l.id, date: l.date, time: l.time || "", amount: l.in, kind: inflowKind(l), type: l.type || "", desc: l.desc || "" }; });
+      .map(function(l) { return { id: l.id, date: l.date, time: l.time || "", amount: l.in, kind: inflowKind(l, rules), type: l.type || "", desc: l.desc || "" }; })
+      .filter(function(l) { return l.kind !== "ignore"; });
   };
   var covered = function(a, from, to) { return !!(a && a.full) && lineCovered(st, a.full, from) && lineCovered(st, a.full, to); };
   var posDay = function(b, ch, d) { var src = d.slice(0, 7) === ym ? S : Sp, B = src.data[b]; return B && B.byDay && B.byDay[d] ? B.byDay[d][ch] || 0 : 0; };
@@ -1738,25 +1892,53 @@ function incomeCheck(y, m) {
       pos: pos, bank: best.bank, lagDays: best.lag, feePct: feePct, fee: round2(pos - best.bank), setFeePct: G.branches.map(function(b) { return Number(routing[b].cardFeePct) || 0; })[0],
       odd: feePct !== null && (feePct < 0 || feePct > 4) });
   });
+  // what the bank calls each kind of money in, per account used for sales — the owner says which is card / transfer / cash
+  var used = {};
+  reg.branches.forEach(function(b) { SALES_CHANNELS.forEach(function(ch) { var k = routing[b] && routing[b][ch]; if (k && byKey[k] && S.data[b]) (used[k] = used[k] || {})[ch] = (used[k][ch] || []).concat([b]); }); });
+  out.labels = Object.keys(used).map(function(k) {
+    var a = byKey[k], g = {};
+    if (!a.full) return null;
+    st.lines.filter(function(l) { return l.account === a.full && l.bank === a.bank && l.in > 0 && l.date >= first && l.date <= last && !counterpartyAccount(reg, l); }).forEach(function(l) {
+      var key = typeKey(l.type) + "|" + descKey(l.desc), x = g[key] || (g[key] = { type: typeKey(l.type), desc: descKey(l.desc), sample: l.desc || "", count: 0, amount: 0 });
+      x.count++; x.amount = round2(x.amount + l.in);
+      var r = inflowRule(l, rules);
+      x.kind = inflowKind(l, rules); x.rule = r ? { desc: r.desc || "", kind: r.kind } : null;
+    });
+    var groups = Object.values(g).sort(function(p, q) { return q.amount - p.amount; });
+    var byType = {};
+    groups.forEach(function(x) { var t = byType[x.type] || (byType[x.type] = { type: x.type, count: 0, amount: 0 }); t.count += x.count; t.amount = round2(t.amount + x.amount); });
+    return { account: acctLabelOf(a), bank: a.bank, channels: Object.keys(used[k]), types: Object.values(byType).sort(function(p, q) { return q.amount - p.amount; }),
+      groups: groups.slice(0, 30), more: groups.length > 30 ? { count: groups.slice(30).reduce(function(x, y) { return x + y.count; }, 0), amount: round2(groups.slice(30).reduce(function(x, y) { return x + y.amount; }, 0)) } : null };
+  }).filter(Boolean);
+  // transfer + card together per account: right even while the bank's labels are not sorted out yet (card fees make bank a little lower)
+  out.combined = Object.keys(used).filter(function(k) { return used[k].transfer || used[k].card; }).map(function(k) {
+    var a = byKey[k], pos = 0;
+    ["transfer", "card"].forEach(function(ch) { (used[k][ch] || []).forEach(function(b) { pos += days.reduce(function(x, d) { return x + posDay(b, ch, d); }, 0); }); });
+    var bank = round2(inflows(a, first, last).filter(function(l) { return l.kind !== "cash"; }).reduce(function(x, l) { return x + l.amount; }, 0));
+    pos = round2(pos);
+    return { account: acctLabelOf(a), channels: ["transfer", "card"].filter(function(ch) { return used[k][ch]; }), branches: [].concat(used[k].transfer || [], used[k].card || []).filter(function(v, i, arr) { return arr.indexOf(v) === i; }),
+      coverage: a.full ? statementCoverage(st, a.full, ym) : "none", pos: pos, bank: bank, diff: round2(bank - pos), pct: pos > 0 ? Math.round((bank / pos - 1) * 10000) / 100 : null };
+  });
   // cash: front-desk drawer per branch. Petty cash is a separate box topped up FROM the drawer,
   // so the drawer loses the top-ups ("เติมเงิน (หักเงินสดหน้าร้าน)"), not the petty spending.
   var P = loadPetty(), DR = loadDrawer(), okStatus = function(e) { return !e.status || /สำเร็จ|อนุมัติ/.test(e.status); };
   reg.branches.forEach(function(b) {
     var k = routing[b] && routing[b].cash, a = k && byKey[k];
     if (!S.data[b]) return;
-    var topup = {}, other = {}, spent = 0;
+    var topup = {}, other = {}, spent = 0, refunds = [];
     Object.keys(P.branches).forEach(function(raw) {
       if (mapPosBranch(raw, reg, pnl) !== b) return;
       Object.values(P.branches[raw].entries).forEach(function(e) {
         if (!e.date || e.date < first || e.date > last || e.status !== "สำเร็จ") return;
-        if (/เติม/.test(e.type) && e.in > 0) topup[e.date] = (topup[e.date] || 0) + e.in;
+        if (/เติม/.test(e.type) && !/โอน/.test(e.type) && e.in > 0) topup[e.date] = (topup[e.date] || 0) + e.in;
+        if (/รายจ่าย/.test(e.type) && e.out > 0 && REFUND_RE.test(e.category || "")) refunds.push({ date: e.date, amount: e.out, item: e.category });
         if (/รายจ่าย/.test(e.type) && e.out > 0) spent += e.out;
         if (e.other > 0) other[e.date] = (other[e.date] || 0) + e.other;
       });
     });
     var sumObj = function(o) { return round2(Object.values(o).reduce(function(x, v) { return x + v; }, 0)); };
-    var deps = inflows(a, first, addDays(last, 5)).filter(function(l) { return l.kind === "cash"; });
-    var monthDeps = deps.filter(function(l) { return l.date <= last; });
+    var deps = inflows(a, addDays(first, -1), addDays(last, 5)).filter(function(l) { return l.kind === "cash"; });
+    var monthDeps = deps.filter(function(l) { return l.date >= first && l.date <= last; });
     var hand = 0, sinceIn = 0, sinceOut = 0, lastDep = null, rounds = [];
     days.forEach(function(d) {
       // a deposit on day d holds cash taken up to the day before
@@ -1770,7 +1952,7 @@ function incomeCheck(y, m) {
     var posCash = round2(days.reduce(function(x, d) { return x + posDay(b, "cash", d); }, 0));
     var row = { branch: b, account: a ? acctLabelOf(a) : null, coverage: a && a.full ? statementCoverage(st, a.full, ym) : "none",
       posCash: posCash, otherIn: sumObj(other), topups: sumObj(topup), deposited: round2(monthDeps.reduce(function(x, l) { return x + l.amount; }, 0)),
-      pettySpent: round2(spent), lastDeposit: lastDep,
+      pettySpent: round2(spent), refunds: refunds, lastDeposit: lastDep,
       daysSinceDeposit: lastDep ? Math.round((Date.parse(last) - Date.parse(lastDep)) / 86400000) : null, rounds: rounds, drawer: null };
     row.movement = round2(row.posCash + row.otherIn - row.topups - row.deposited);
     // drawer report (when MediSense exports it): recorded deposits vs the bank, drawer takings vs the sales report, balance
@@ -1784,15 +1966,18 @@ function incomeCheck(y, m) {
         var startPer = [].concat.apply([], raws.map(function(raw) { return DR.branches[raw].periods; })).filter(function(p) { return p.from <= first && p.to >= first; })[0];
         var opening = before.length ? before[before.length - 1].balance : (startPer ? startPer.opening : null), closing = upto.length ? upto[upto.length - 1].balance : null;
         var sumK = function(kind, f) { return round2(inMonth.filter(function(e) { return e.kind === kind; }).reduce(function(x, e) { return x + (e[f] || 0); }, 0)); };
-        var used = {}, recDeps = inMonth.filter(function(e) { return e.kind === "deposit"; }).map(function(e) {
-          var hit = deps.find(function(l) { return !used[l.id] && Math.abs(l.amount - e.out) < 0.01 && l.date >= e.date && l.date <= addDays(e.date, 5); });
-          if (hit) used[hit.id] = true;
+        var salesNet = round2(sumK("sale", "in") - sumK("sale", "out")); // MediSense day rows carry cancelled / refunded receipts as "out"
+        var usedL = {}, recDeps = inMonth.filter(function(e) { return e.kind === "deposit"; }).map(function(e) {
+          var hit = deps.find(function(l) { return !usedL[l.id] && Math.abs(l.amount - e.out) < 0.01 && l.date >= addDays(e.date, -1) && l.date <= addDays(e.date, 5); });
+          if (hit) usedL[hit.id] = true;
           return { date: e.date, amount: e.out, detail: e.detail || e.category, bankDate: hit ? hit.date : null };
         });
-        row.drawer = { opening: opening, closing: closing, sales: sumK("sale", "in"), topups: sumK("topup", "out"), deposits: sumK("deposit", "out"),
-          salesDiff: round2(sumK("sale", "in") - posCash),
+        var srcPer = [].concat.apply([], raws.map(function(raw) { return DR.branches[raw].periods; })).filter(function(p) { return p.from <= last && p.to >= first; });
+        row.drawer = { source: srcPer.some(function(p) { return p.source === "medisense"; }) ? "medisense" : "file", opening: opening, closing: closing, sales: salesNet, topups: sumK("topup", "out"), deposits: sumK("deposit", "out"),
+          otherIn: sumK("other_in", "in"), topupsDiff: round2(sumK("topup", "out") - row.topups),
+          salesDiff: round2(salesNet - posCash),
           recordedNotInBank: recDeps.filter(function(x) { return !x.bankDate; }),
-          bankNotRecorded: monthDeps.filter(function(l) { return !used[l.id]; }).map(function(l) { return { date: l.date, amount: l.amount }; }),
+          bankNotRecorded: monthDeps.filter(function(l) { return !usedL[l.id]; }).map(function(l) { return { date: l.date, amount: l.amount }; }),
           expectedClosing: opening === null ? null : round2(opening + row.posCash + row.otherIn - row.topups - row.deposited) };
         if (row.drawer.expectedClosing !== null && closing !== null) row.drawer.closingDiff = round2(closing - row.drawer.expectedClosing);
       }
@@ -1801,6 +1986,28 @@ function incomeCheck(y, m) {
   });
   return out;
 }
+// keyword → category rules (checked before the recipient memory)
+app.get("/api/cat-rules", auth, function(req, res) { res.json({ rules: catRules(), categories: loadCategories() }); });
+app.post("/api/cat-rules", auth, function(req, res) {
+  if (!Array.isArray(req.body.rules)) return res.status(400).json({ error: "rules required" });
+  var cats = loadCategories(), seen = {};
+  var rules = req.body.rules.map(function(r) { return { match: String((r && r.match) || "").trim().toLowerCase().slice(0, 60), category: r && r.category }; })
+    .filter(function(r) { if (!r.match || cats.indexOf(r.category) === -1 || seen[r.match]) return false; seen[r.match] = true; return true; }).slice(0, 200);
+  var s = loadSettings(); s.catRules = rules; saveSettings(s);
+  res.json({ ok: true, rules: rules });
+});
+// label a kind of statement money-in line: {bank, type, desc ("" = whole type), kind: card|transfer|cash|ignore|"" (remove)}
+app.post("/api/inflow-rule", auth, function(req, res) {
+  var b = req.body || {}, kind = String(b.kind || "");
+  if (!b.bank || b.type === undefined) return res.status(400).json({ error: "bank and type required" });
+  if (kind && ["card", "transfer", "cash", "ignore"].indexOf(kind) === -1) return res.status(400).json({ error: "bad kind" });
+  var r = { bank: String(b.bank), type: typeKey(b.type), desc: descKey(b.desc || "") };
+  var s = loadSettings();
+  s.inflowRules = (s.inflowRules || []).filter(function(x) { return !(x.bank === r.bank && x.type === r.type && (x.desc || "") === r.desc); });
+  if (kind) { r.kind = kind; s.inflowRules.push(r); }
+  saveSettings(s);
+  res.json({ ok: true, rules: s.inflowRules });
+});
 app.get("/api/income-check", auth, function(req, res) {
   var pm = prevMonthOf(bkkNow().y, bkkNow().m);
   res.json(incomeCheck(parseInt(req.query.year) || pm.y, parseInt(req.query.month) || pm.m));
@@ -1986,6 +2193,16 @@ function checkMonth(y, m) {
   r.missingStatements = rc.missingStatements;
   // per account: slips must add up to the statement (the bank is the truth) — only the part not already listed above
   var okd = (loadSettings().reconOk || {});
+  // categories that look wrong (does not block "ready" — a hint to check)
+  var cfx = catFlagCtx(all);
+  r.catFlags = [];
+  rows.forEach(function(p) {
+    var c = classify(p, reg);
+    if (c.kind === "internal") return;
+    var f = catFlag(p, cfx);
+    if (f) r.catFlags.push({ id: p.id, display_id: showId(p), date: p.transaction_date, amount: Number(p.amount) || 0, recipient: p.recipient_name || "", purpose: p.purpose || "",
+      category: p.category, source: p.category_source || null, suggest: f.suggest, why: f.why });
+  });
   r.stmtDiff = unexplainedDiffs(y, m, rc).filter(function(a) {
     if (Math.abs(a.unexplained) < 1) return false;
     var k = okd[ymKey(y, m) + "|" + a.full];
@@ -2005,6 +2222,7 @@ function checkMonth(y, m) {
   var need = {};
   Object.keys(r.items).forEach(function(k) { r.items[k].forEach(function(x) { [].concat(x).forEach(function(id) { if (id !== null) need[id] = true; }); }); });
   r.suspectDate.forEach(function(x) { need[x.id] = true; });
+  r.catFlags.forEach(function(x) { need[x.id] = true; });
   r.slips = {};
   all.forEach(function(p) { if (need[p.id]) r.slips[p.id] = p; });
   return r;
@@ -2178,6 +2396,9 @@ function pnlMonth(y, m) {
   var unassignedTotal = unassigned.variable + unassigned.fixed + unassigned.unset + unassigned.capex;
   if (unassignedTotal > 0) warnings.push("ค่าใช้จ่ายที่ยังไม่รู้สาขา " + baht(unassignedTotal) + " ไม่อยู่ในสาขาใด (หักในยอดรวมบริษัทแล้ว)");
   if (prepaidOpen.length) warnings.push("⏳ จ่ายล่วงหน้าที่ยังไม่ได้ใส่จำนวนเดือน (ยังลงเต็มก้อน): " + idList(prepaidOpen));
+  var refunds = pettyCosts(ym, reg, pnl).filter(function(e) { return REFUND_RE.test(e.pettyCategory); });
+  if (refunds.length) warnings.push("💸 คืนเงินลูกค้าจากเงินสดย่อย " + baht(refunds.reduce(function(x, e) { return x + e.amount; }, 0)) + " ยังนับเป็นค่าใช้จ่าย (" + refunds.map(function(e) { return e.branch + " " + e.pettyCategory; }).filter(function(v, i, a) { return a.indexOf(v) === i; }).join(", ") +
+    ") — ถ้ารายงานขายหักยอดนี้ไปแล้ว ให้ตั้งหมวดนี้เป็น \"ไม่ใช่ค่าใช้จ่าย\" ในกล่องหมวดเงินสดย่อย");
   if (al.fallbackEqual) warnings.push("ยังไม่มียอดขาย จึงหารต้นทุนส่วนกลางเท่า ๆ กันไปก่อน");
   return {
     ym: ym, year: y, month: m, branches: branches, company: company, hqBranches: hq, alloc: al,
@@ -2980,7 +3201,7 @@ app.get("/api/slips", auth, function(req, res) {
   }
   // _cls = branch / internal classification for display (computed, never stored)
   var reg = syncAccounts();
-  var all = loadPayments();
+  var all = loadPayments(), cfx = catFlagCtx(all);
   res.json(list.map(function(p) {
     var c = classify(p, reg);
     return Object.assign({}, p, req.query.by === "cost" && year && month ? { _share: costShareIn(p, ymKey(year, month)) } : {}, { _cls: {
@@ -2993,6 +3214,7 @@ app.get("/api/slips", auth, function(req, res) {
       duplicateOf: (function() { var d = duplicateOf(p, all); return d ? showId(d) : null; })(),
       toSimilar: similarToAccount(p, all),
       recipientUnclear: recipientLooksLikeSender(p, reg),
+      catFlag: c.kind === "internal" ? null : catFlag(p, cfx),
       linkedDisplay: p.linked_to ? (function() { var e = all.find(function(q) { return String(q.id) === String(p.linked_to); }); return e ? showId(e) : null; })() : null
     } });
   }));
@@ -3101,8 +3323,7 @@ app.post("/api/statements/line/:id", auth, function(req, res) {
     var rec = { id: nextNumericId(), display_id: nextDisplayId(l.date), imageFile: null, billFile: null, savedAt: new Date().toISOString(), source: "statement", stmt_line: l.id,
       bank_from: acct ? acct.bank : l.bank, account_from: l.account, transaction_date: l.date, transaction_time: l.time, amount: l.out,
       recipient_name: cp.name || l.desc, bank_to: cp.bill ? null : (cp.bank || null), account_to: cp.digits || null, purpose: null, category: null };
-    var vm = vendorCategoryMap()[vendorKey(rec.recipient_name)];
-    if (vm) rec.category = vm;
+    autoCategory(rec);
     list.push(rec);
     savePayments(list);
     l.resolved = { how: "recorded", slipId: rec.id, at: new Date().toISOString() };
@@ -3214,7 +3435,7 @@ app.post("/api/pnl/settings", auth, function(req, res) {
   if (b.pettyCatMap && typeof b.pettyCatMap === "object") {
     if (!pnl.pettyCatMap) pnl.pettyCatMap = {};
     var cats0 = loadCategories();
-    Object.keys(b.pettyCatMap).forEach(function(k) { var v = b.pettyCatMap[k]; if (!v) delete pnl.pettyCatMap[k]; else if (cats0.indexOf(v) !== -1 || v === PETTY_CAT) pnl.pettyCatMap[k] = v; });
+    Object.keys(b.pettyCatMap).forEach(function(k) { var v = b.pettyCatMap[k]; if (!v) delete pnl.pettyCatMap[k]; else if (cats0.indexOf(v) !== -1 || v === PETTY_CAT || v === PETTY_SKIP) pnl.pettyCatMap[k] = v; });
   }
   if (Array.isArray(b.hqBranches)) {
     var brs = loadAccounts().branches;
@@ -3588,13 +3809,13 @@ app.post("/api/categorize", auth, async function(req, res) {
     if (!totalTargets) return res.json({ ok: true, categorized: 0, of: 0 });
     var updated = 0;
     // Pass 1: vendor memory (no AI, free)
-    var vmB = vendorCategoryMap();
+    var vmB = vendorCategoryMap(), rulesB = catRules();
     var freshPre = loadPayments();
     targets = targets.filter(function(p) {
-      var k = vendorKey(p.recipient_name);
-      if (p.recipient_name && vmB[k]) {
+      var k = vendorKey(p.recipient_name), rc = ruleCategory(p, rulesB);
+      if (rc || (p.recipient_name && vmB[k])) {
         var iP = freshPre.findIndex(function(q) { return q.id === p.id; });
-        if (iP !== -1 && !freshPre[iP].category) { freshPre[iP].category = vmB[k]; updated++; }
+        if (iP !== -1 && !freshPre[iP].category) { freshPre[iP].category = rc ? rc.category : vmB[k]; freshPre[iP].category_source = rc ? "rule" : "vendor"; updated++; }
         return false;
       }
       return true;
@@ -3616,7 +3837,7 @@ app.post("/api/categorize", auth, async function(req, res) {
         if (!m || m.category == null) return;
         if (cats.indexOf(m.category) === -1) return;
         var i2 = fresh.findIndex(function(p) { return p.id === m.id; });
-        if (i2 !== -1 && !fresh[i2].category) { fresh[i2].category = m.category; updated++; }
+        if (i2 !== -1 && !fresh[i2].category) { fresh[i2].category = m.category; fresh[i2].category_source = "ai"; updated++; }
       });
       savePayments(fresh);
     }
@@ -3706,9 +3927,15 @@ app.patch("/api/slips/:id", auth, function(req, res) {
   if (newName !== undefined && newName && list[idx].recipient_name && newName !== list[idx].recipient_name && !list[idx].recipient_read) {
     list[idx].recipient_read = list[idx].recipient_name; // what the AI read — used to auto-correct the same misread next time
   }
+  var catBefore = list[idx].category || null;
   allowed.forEach(function(f) {
     if (req.body[f] !== undefined) list[idx][f] = req.body[f];
   });
+  // a person picked a different category, or ticked "category is right" → no longer an automatic pick
+  if ((req.body.category !== undefined && (req.body.category || null) !== catBefore) || req.body.cat_ok === true) {
+    if (list[idx].category) { list[idx].category_source = "manual"; list[idx].cat_ok = true; }
+    else { delete list[idx].category_source; delete list[idx].cat_ok; }
+  }
   if (list[idx].cost_type && COST_TYPES.indexOf(list[idx].cost_type) === -1) delete list[idx].cost_type;
   if (!list[idx].cost_type) delete list[idx].cost_type;
   if (list[idx].cost_month && !/^\d{4}-\d{2}$/.test(list[idx].cost_month)) delete list[idx].cost_month;
