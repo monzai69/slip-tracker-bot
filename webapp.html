@@ -263,6 +263,9 @@ textarea{width:100%;padding:10px;border:1px solid var(--border);border-radius:10
       </div>
       <div class="small mt">Tap ✕ on a chip to remove. Changes apply to AI picks immediately; existing transactions keep their category.</div>
     </div>
+    <div class="section-title mt">🔤 Keyword → category</div>
+    <div class="card"><div id="catRules"><div class="small">Loading…</div></div>
+      <div class="small mt">When "purpose" or the recipient has the word, the new slip gets that category — before "same recipient as last time" and before the AI. Slips already saved with another category show 🔎 in the check list. English words match at the start of a word (df ≠ pdf).</div></div>
     <div class="section-title mt">🏷 Fixed / variable by category <span class="small">(for P&amp;L)</span></div>
     <div class="card"><div id="costTypeRows"><div class="small">Loading…</div></div><div class="small mt">Fixed = about the same every month whatever the sales (rent, salary, insurance, repairs). Variable = goes up and down with sales (medicine, doctor fee, commission). Investment = not a cost of the month (equipment, renovation). "Not classified" counts as fixed until you choose. A single slip can be changed in ✏️ Edit.</div></div>
   </div>
@@ -732,8 +735,11 @@ var SLIP_FLAGS = [
   ["noCat", "🏷 No category", function(p, c){ return c.kind!=="internal" && !(c.category||p.category); }],
   ["internal", "🔁 Internal", function(p, c){ return c.kind==="internal"; }],
   ["noImage", "📸 No slip picture", function(p){ return !p.imageFile; }],
-  ["prepaid", "⏳ Paid in advance", function(p){ return !!p.prepaid; }]
+  ["prepaid", "⏳ Paid in advance", function(p){ return !!p.prepaid; }],
+  ["autoCat", "🤖 Category picked automatically", function(p){ return !!AUTO_SRC[p.category_source] && !p.cat_ok && !!p.category; }],
+  ["catFlag", "🔎 Category looks wrong", function(p, c){ return !!c.catFlag; }]
 ];
+var AUTO_SRC = { rule: "🤖 keyword rule", vendor: "🤖 same recipient as before", ai: "🤖 AI" };
 function slipAcct(p){ var c = p._cls||{}; return c.fromAcct || ((p.bank_from||"?")+" ****"+String(p.account_from||"????").replace(/\D/g,"").slice(-4)); }
 function setSlipFilter(k, v) {
   if (k === "flag") { if (SLIP_F.flags[v]) delete SLIP_F.flags[v]; else SLIP_F.flags[v] = true; }
@@ -782,6 +788,8 @@ function renderSlips() {
       else if (c.needsBill === false && !bl.length && !p.evidence_note) billBtn = '<button class="btn btn-gray btn-sm" onclick="openBills('+p.id+')">＋ Bill (optional)</button>';
       var cat = c.category || p.category;
       var catChip = cat ? '<span class="tag tag-cat">🏷 '+esc(cat.split("/")[0])+'</span>' : '';
+      if (p.category && AUTO_SRC[p.category_source] && !p.cat_ok) catChip += ' <span class="tag" style="background:#ECEFF1;color:#455A64" title="'+esc(AUTO_SRC[p.category_source])+' — not checked yet">🤖</span> <a href="#" class="small" onclick="catOk('+p.id+');return false">✓ right</a>';
+      if (c.catFlag) catChip += ' <span class="tag tag-new">🔎 '+esc(c.catFlag.why)+' → <a href="#" onclick="setCat('+p.id+',\''+esc(c.catFlag.suggest).replace(/'/g,"\\'")+'\');return false">change to '+esc(c.catFlag.suggest.split("/")[0])+'</a></span>';
       return '<div class="slip-item">'+
         '<div class="slip-head"><span class="slip-id">#'+esc(p.display_id||p.id)+'</span><span class="amt"'+(c.kind==="internal"?' style="color:#90A4AE;text-decoration:line-through"':'')+'>฿'+Number(p.amount||0).toLocaleString("th-TH",{minimumFractionDigits:2})+'</span></div>'+
         '<div class="small mt">'+(p.transaction_date||"⚠️ no date")+' '+(p.transaction_time||"")+' · '+esc(p.bank_from||"?")+' ****'+esc(p.account_from||"????")+' → '+esc(p.recipient_name||p.bank_to||"?")+'</div>'+
@@ -1278,6 +1286,29 @@ function covNote(c) { return c==="full" ? "" : ' <span class="small" style="colo
 function renderIncome(d) {
   if (!d.salesFile) return '<div class="small">No sales report for '+esc(d.ym)+' yet — upload the MediSense sales file first.</div>';
   var h = '<div class="small">'+esc(d.ym)+' · from the sales report'+(d.salesFull?'':' (part of the month only)')+' and the bank statements. Accounts per channel are set in Report → 🏦 Accounts → where sales money goes.</div>';
+  // transfer + card together (works even before the bank's labels are sorted)
+  if ((d.combined||[]).length) {
+    h += '<div class="rdy-title mt">🔁💳 Transfer + card together</div>';
+    h += d.combined.map(function(c){
+      return '<div class="small" style="margin-top:4px"><b>'+esc(c.account)+'</b> ('+esc(c.branches.join(", "))+' · '+esc(c.channels.join(" + "))+')'+covNote(c.coverage)+'<br>sales system '+fmtB(c.pos)+' · bank '+fmtB(c.bank)+' · '+
+        (c.pct===null?'–':'<b style="color:'+(c.pct<-5||c.pct>1?'#C62828':'#1B8A4C')+'">'+(c.pct>0?'+':'')+c.pct.toFixed(2)+'%</b>')+'</div>';
+    }).join("")+'<div class="small">A little under 0% is normal (card fee, card money of the last days arrives next month). Far below = money missing or on another account; above 0% = money in that is not sales (e.g. a loan, an owner top-up) — label it ⛔ below.</div>';
+  }
+  // what the bank calls each money-in line → owner labels them
+  if ((d.labels||[]).length) {
+    h += '<details class="mt"><summary class="rdy-title" style="display:list-item">🏷 What the bank calls the money in (label so card / transfer / cash are split right)</summary>';
+    h += d.labels.map(function(a){
+      return '<div class="small" style="margin-top:6px"><b>'+esc(a.account)+'</b> — used for '+esc(a.channels.join(", "))+'</div>'+
+        '<table class="stats-table" style="font-size:12px"><tr><th>Bank text</th><th>Lines</th><th>Amount</th><th>Counted as</th></tr>'+
+        a.groups.map(function(g){
+          var cur = g.rule ? g.rule.kind : "";
+          var sel = '<select onchange="setInflowRule(\''+esc(a.bank)+'\',\''+esc(g.type).replace(/'/g,"\\'")+'\',\''+esc(g.desc).replace(/'/g,"\\'")+'\',this.value)">'+
+            [["","auto: "+KIND_TXT[g.rule?"":g.kind]],["card","💳 card"],["transfer","🔁 transfer"],["cash","💵 cash deposit"],["ignore","⛔ not sales"]].map(function(o){ return '<option value="'+o[0]+'"'+(o[0]===cur?' selected':'')+'>'+o[1]+'</option>'; }).join("")+'</select>';
+          return '<tr><td>'+esc(g.type||"—")+'<div class="small">'+esc(g.sample.slice(0,50))+'</div></td><td class="num">'+g.count+'</td><td class="num">'+fmtB(g.amount)+'</td><td>'+sel+(g.rule&&g.rule.desc===""?'<div class="small">(whole type)</div>':'')+'</td></tr>';
+        }).join("")+(a.more?'<tr><td class="small">+ '+a.more.count+' other lines</td><td></td><td class="num">'+fmtB(a.more.amount)+'</td><td></td></tr>':'')+'</table>'+
+        (a.types.length>1?'<div class="small">Whole type at once: '+a.types.map(function(t){ return esc(t.type||"—")+' '+fmtB(t.amount)+' <select onchange="setInflowRule(\''+esc(a.bank)+'\',\''+esc(t.type).replace(/'/g,"\\'")+'\',\'\',this.value)"><option value="">…</option><option value="card">💳</option><option value="transfer">🔁</option><option value="cash">💵</option><option value="ignore">⛔</option></select>'; }).join(" · ")+'</div>':'');
+    }).join("")+'<div class="small">Saved for every month. "auto" = guessed from words like บัตร / card / EDC / ฝากเงินสด.</div></details>';
+  }
   // transfer
   h += '<div class="rdy-title mt">🔁 Transfers</div>';
   h += d.transfer.length ? d.transfer.map(function(t){
@@ -1290,8 +1321,8 @@ function renderIncome(d) {
   h += '<div class="rdy-title mt">💳 Card — bank fee</div>';
   h += d.card.length ? d.card.map(function(c){
     return '<div class="small" style="margin-top:4px"><b>'+esc(c.account)+'</b> ('+esc(c.branches.join(", "))+')'+covNote(c.coverage)+'<br>sales system '+fmtB(c.pos)+' · bank paid '+fmtB(c.bank)+' (arrives '+c.lagDays+' day(s) later)<br>'+
-      'fee '+fmtB(c.fee)+' = <b style="font-size:15px;color:'+(c.odd?'#C62828':'#1B8A4C')+'">'+(c.feePct===null?"–":c.feePct.toFixed(2)+"%")+'</b>'+
-      (c.odd?' ⚠️ unusual — maybe card money went to another account, or a card sale was recorded as another channel':'')+
+      (c.odd ? '⚠️ fee '+(c.feePct===null?"–":c.feePct.toFixed(2)+"%")+' is not believable — card money is mixed with transfers (label the bank text above), went to another account, or a card sale was recorded as another channel. Check "Transfer + card together" instead.'
+        : 'fee '+fmtB(c.fee)+' = <b style="font-size:15px;color:#1B8A4C">'+(c.feePct===null?"–":c.feePct.toFixed(2)+"%")+'</b>')+
       (c.feePct!==null && !c.odd && Math.abs(c.feePct-(c.setFeePct||0))>=0.05 ? ' <button class="btn btn-gray btn-sm" onclick="useCardFee(\''+esc(c.branches.join("|"))+'\','+c.feePct+')">Use '+c.feePct.toFixed(2)+'% for the balance estimate</button>' : '')+'</div>';
   }).join("") : '<div class="small">No card account set.</div>';
   // cash
@@ -1305,10 +1336,12 @@ function renderIncome(d) {
       c.rounds.map(function(r){ return '<tr><td>'+esc(r.date.slice(5))+'</td><td class="num">'+fmtB(r.expected)+'<div class="small">'+fmtB(r.collected)+' − '+fmtB(r.spent)+'</div></td><td class="num">'+fmtB(r.deposited)+'</td><td class="num">'+incomeDiff(r.diff)+'</td></tr>'; }).join("")+
       '</table><div class="small">The first deposit of the month also holds cash from last month, so its difference is normal. The drawer keeps some change, so small differences are normal too.</div></details>';
     var D = c.drawer;
-    if (!D) x += '<div class="small" style="color:var(--muted)">🧾 No cash-drawer report yet — when it is in the Drive folder, recorded deposits are checked against the bank here.</div>';
+    if ((c.refunds||[]).length) x += '<div class="small" style="color:var(--orange)">💸 Refund to customers paid from petty cash: '+c.refunds.map(function(r){ return esc(r.date.slice(5))+' '+fmtB(r.amount); }).join(", ")+' — not a cost if the sales report already took it off (P&amp;L tab → petty-cash categories → 🚫)</div>';
+    if (!D) x += '<div class="small" style="color:var(--muted)">🧾 No drawer data yet — upload the "MediSense cash" Excel (made with tools/medisense-cash-xlsx.js) to check recorded deposits against the bank.</div>';
     else {
-      x += '<div class="small" style="margin-top:4px">🧾 <b>Drawer report</b>: takings '+fmtB(D.sales)+' vs sales system '+fmtB(c.posCash)+' '+incomeDiff(D.salesDiff)+
-        (D.closing!==null?'<br>balance at month end '+fmtB(D.closing)+(D.expectedClosing!==null?' · expected '+fmtB(D.expectedClosing)+' '+incomeDiff(D.closingDiff||0):''):'')+'</div>';
+      x += '<div class="small" style="margin-top:4px">🧾 <b>Drawer ('+(D.source==="medisense"?"MediSense":"report file")+')</b>: takings '+fmtB(D.sales)+' vs sales report '+fmtB(c.posCash)+' '+incomeDiff(D.salesDiff)+
+        '<br>top-ups to petty cash '+fmtB(D.topups)+' vs petty-cash list '+fmtB(c.topups)+' '+incomeDiff(D.topupsDiff||0)+
+        (D.closing!==null?'<br>drawer at month end <b>'+fmtB(D.closing)+'</b> (should be deposited next month)'+(D.expectedClosing!==null?' · expected '+fmtB(D.expectedClosing)+' '+incomeDiff(D.closingDiff||0):''):'')+'</div>';
       if (D.recordedNotInBank.length) x += '<div class="small" style="color:#C62828">🚨 Recorded as deposited, but not in the bank statement: '+D.recordedNotInBank.map(function(r){ return esc(r.date.slice(5))+' '+fmtB(r.amount); }).join(", ")+'</div>';
       if (D.bankNotRecorded.length) x += '<div class="small" style="color:var(--orange)">⚠️ Deposit in the bank, not recorded in the drawer: '+D.bankNotRecorded.map(function(r){ return esc(r.date.slice(5))+' '+fmtB(r.amount); }).join(", ")+'</div>';
       if (!D.recordedNotInBank.length && !D.bankNotRecorded.length) x += '<div class="small" style="color:#1B8A4C">✅ Every recorded deposit is in the bank</div>';
@@ -1316,6 +1349,10 @@ function renderIncome(d) {
     return x;
   }).join("");
   return h;
+}
+var KIND_TXT = { card: "💳 card", transfer: "🔁 transfer", cash: "💵 cash", ignore: "⛔ not sales", "": "" };
+function setInflowRule(bank, type, desc, kind) {
+  api("POST","/api/inflow-rule",{bank:bank,type:type,desc:desc,kind:kind}).then(function(d){ if (d.ok) { toast("🏷 Saved"); loadStats(); } else toast("❌ "+(d.error||"error")); });
 }
 function useCardFee(branches, pct) {
   loadAccounts(function(){
@@ -1331,6 +1368,7 @@ function loadStats() {
   var by = document.getElementById("statsBy").value || "date";
   var q = by === "cost" ? "&by=cost" : "";
   loadCostTypes();
+  loadCatRules();
   loadIncome(y, m);
   Promise.all([
     api("GET","/api/slips?year="+y+"&month="+m+q),
@@ -1384,6 +1422,20 @@ function saveCats() {
     else toast("❌ "+(d.error||"error"));
   });
 }
+var CAT_RULES = [];
+function loadCatRules() { api("GET","/api/cat-rules").then(function(d){ CAT_RULES = d.rules; renderCatRules(); }); }
+function renderCatRules() {
+  var opts = function(sel){ return CATS.map(function(c){ return '<option value="'+esc(c)+'"'+(c===sel?' selected':'')+'>'+esc(c)+'</option>'; }).join(""); };
+  document.getElementById("catRules").innerHTML = CAT_RULES.map(function(r, i){
+    return '<div class="ct-row"><span><b>'+esc(r.match)+'</b> →</span><select onchange="CAT_RULES['+i+'].category=this.value;saveCatRules()">'+opts(r.category)+'</select> <button class="btn btn-gray btn-sm" onclick="CAT_RULES.splice('+i+',1);saveCatRules()">✕</button></div>';
+  }).join("") + '<div class="row mt"><input id="newRuleWord" placeholder="word e.g. df, all skin, ค่าเช่า" style="flex:1"><select id="newRuleCat" style="flex:1">'+opts("")+'</select><button class="btn btn-green btn-sm" onclick="addCatRule()">＋ Add</button></div>';
+}
+function addCatRule() {
+  var w = document.getElementById("newRuleWord").value.trim(), c = document.getElementById("newRuleCat").value;
+  if (!w || !c) return;
+  CAT_RULES.push({ match: w, category: c }); saveCatRules();
+}
+function saveCatRules() { api("POST","/api/cat-rules",{rules:CAT_RULES}).then(function(d){ if (d.ok) { CAT_RULES = d.rules; renderCatRules(); toast("🔤 Rules saved"); } else toast("❌ "+(d.error||"error")); }); }
 function addCat() {
   var v = document.getElementById("newCat").value.trim();
   if (!v) return;
@@ -1627,6 +1679,11 @@ function loadReadiness() {
         '<button class="btn btn-orange btn-sm" onclick="rdyBills('+p.id+')">📄 Add bill / 📝 note</button>'+
         '<button class="btn btn-gray btn-sm" onclick="rdyNoBill('+p.id+')">🚫 No bill expected</button>'); })));
     secs.push(rdySection("🏷 No category", "", (it.noCategory||[]).map(S).filter(Boolean).map(function(p){ return slipRow(p, catSelect(p)); })));
+    secs.push(rdySection("🔎 Category looks wrong", "Does not block \"ready\" — a hint to check. Keyword rules are in Stats → 🔤 Keyword → category.",
+      (r.catFlags||[]).filter(function(x){ return S(x.id); }).map(function(x){ var p = S(x.id); return slipRow(p,
+        '<span class="small">now <b>'+esc(String(x.category).split("/")[0])+'</b>'+(AUTO_SRC[x.source]?' ('+AUTO_SRC[x.source]+')':'')+' · '+esc(x.why)+'</span>'+
+        '<button class="btn btn-green btn-sm" onclick="markSlip('+p.id+',{category:\''+esc(x.suggest).replace(/'/g,"\\'")+'\'})">➡️ Change to '+esc(x.suggest.split("/")[0])+'</button>'+
+        '<button class="btn btn-gray btn-sm" onclick="markSlip('+p.id+',{cat_ok:true})">✓ '+esc(String(x.category).split("/")[0])+' is right</button>'+catSelect(p)); })));
     secs.push(rdySection("🔁 Internal transfer?", "Money to a name like our company — is it a transfer between our own accounts?",
       (it.pendingInternal||[]).map(S).filter(Boolean).map(function(p){ return slipRow(p,
         '<button class="btn btn-green btn-sm" onclick="rdyInternal('+p.id+',true)">✅ Yes, internal</button>'+
@@ -1753,6 +1810,7 @@ function showImportResults(list) {
   document.getElementById("stmtResults").innerHTML = list.map(function(r){
     var name = esc(r.file || r.name || "");
     if (r.ok && r.kind==="sales_xlsx") return "📊 "+name+" — sales "+esc(r.months.join(", "))+": "+r.bills+" bills · "+esc(r.summary);
+    if (r.ok && r.kind==="medisense_cash") return "💵 "+name+" — MediSense cash "+esc(r.period.from)+" → "+esc(r.period.to)+": "+Object.keys(r.branches).map(function(b){ return esc(b)+" "+r.branches[b].drawer+" drawer + "+r.branches[b].petty+" petty items"; }).join(", ");
     if (r.ok && r.kind==="drawer_xlsx") return "🧾 "+name+" — cash drawer "+esc(r.branch)+" "+esc(r.period.from)+" → "+esc(r.period.to)+", "+r.entries+" items (balance checked)";
     if (r.ok && r.kind==="petty_xlsx") return "💵 "+name+" — petty cash "+esc(r.branch)+" "+esc(r.period.from)+" → "+esc(r.period.to)+", "+r.entries+" items (balance checked)";
     if (r.removed) return "🗑 "+name+" — "+esc(r.msg);
@@ -1803,13 +1861,13 @@ function mapPos(raw, branch) { api("POST","/api/payroll/branch-map",{kind:"pos",
 function loadPettyCats() {
   api("GET","/api/petty/categories").then(function(d){
     if (!d.categories.length) return;
-    var opts = function(sel){ return '<option value="">เงินสดย่อย/Petty cash</option>'+CATS.map(function(c){ return '<option value="'+esc(c)+'"'+(sel===c?' selected':'')+'>'+esc(c)+'</option>'; }).join(""); };
+    var opts = function(sel){ return '<option value="">เงินสดย่อย/Petty cash</option><option value="-"'+(sel==="-"?' selected':'')+'>🚫 ไม่ใช่ค่าใช้จ่าย (คืนเงินลูกค้า)</option>'+CATS.map(function(c){ return '<option value="'+esc(c)+'"'+(sel===c?' selected':'')+'>'+esc(c)+'</option>'; }).join(""); };
     document.getElementById("pettyCats").innerHTML = d.categories.map(function(c){
       return '<div class="ct-row"><span>'+esc(c.category)+' <span class="small">'+fmtB(c.total)+'</span></span><select onchange="mapPettyCat(\''+esc(c.category).replace(/'/g,"\\'")+'\',this.value)">'+opts(c.mapped)+'</select></div>';
     }).join("")+'<div class="small mt">Reports in: '+d.branches.map(function(b){ return esc(b.name)+" ("+esc(b.periods.join(", "))+")"; }).join(" · ")+'</div>';
   });
 }
-function mapPettyCat(cat, v) { var m = {}; m[cat] = v; api("POST","/api/pnl/settings",{pettyCatMap:m}).then(function(){ toast("💵 "+cat+" → "+(v||"Petty cash")); loadDash(); }); }
+function mapPettyCat(cat, v) { var m = {}; m[cat] = v; api("POST","/api/pnl/settings",{pettyCatMap:m}).then(function(){ toast("💵 "+cat+" → "+(v==="-"?"not a cost":(v||"Petty cash"))); loadDash(); }); }
 
 // ── Payroll split (P&L tab) ──
 function loadPayrollBox() {
@@ -1881,6 +1939,8 @@ function fixDate(id, d) {
     toast("📅 Fixed → #"+(p.display_id||p.id)); loadReadiness(); loadSlips(); loadMatch();
   });
 }
+function catOk(id) { api("PATCH","/api/slips/"+id,{cat_ok:true}).then(function(){ toast("✓ Category checked"); loadSlips(); }); }
+function setCat(id, c) { api("PATCH","/api/slips/"+id,{category:c}).then(function(){ toast("🏷 "+c.split("/")[0]); loadSlips(); }); }
 function markSlip(id, body) {
   api("PATCH","/api/slips/"+id,body).then(function(){ toast("✅ Saved"); loadReadiness(); loadSlips(); });
 }
